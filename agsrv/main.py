@@ -14,7 +14,7 @@ from fastapi.responses import Response
 from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from agsrv import claude, codex, muse
+from agsrv import agy, claude, codex, muse
 from agsrv.claude import (
     AgentExecutionError,
     AgentRunner,
@@ -26,6 +26,8 @@ from agsrv.config import Settings
 from agsrv.jobs import JobManager
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
+    AgyQueryRequest,
+    AgyQueryResponse,
     CodexQueryRequest,
     CodexQueryResponse,
     InfoResponse,
@@ -36,6 +38,7 @@ from agsrv.schemas import (
 )
 from agsrv.security import (
     auth_dependency,
+    check_agy_sandbox_cwd,
     check_permission_mode,
     check_sandbox_cwd,
     check_sandbox_opt_out,
@@ -57,6 +60,7 @@ VERSION = _package_version("agsrv")
 DISCONNECT_POLL_INTERVAL = 0.1
 PROBE_TIMEOUT = 10.0
 MUSE_PROBE_TIMEOUT = 10.0
+AGY_PROBE_TTL = 30.0
 
 # Keep detached Codex cleanup alive if the request task is cancelled.
 _pump_tasks: set[asyncio.Task[Any]] = set()
@@ -162,6 +166,19 @@ class _SlotLease:
 
 @asynccontextmanager
 async def _codex_slot(app: FastAPI) -> AsyncGenerator[_SlotLease, None]:
+    """Acquire Codex capacity.
+
+    Yields:
+        After acquiring the slot.
+    """
+    async with _semaphore_slot(app.state.codex_semaphore) as lease:
+        yield lease
+
+
+@asynccontextmanager
+async def _semaphore_slot(
+    semaphore: asyncio.Semaphore,
+) -> AsyncGenerator[_SlotLease, None]:
     """Acquire capacity for an operation.
 
     Yields:
@@ -170,7 +187,6 @@ async def _codex_slot(app: FastAPI) -> AsyncGenerator[_SlotLease, None]:
     Raises:
         HTTPException: If capacity is exhausted.
     """
-    semaphore: asyncio.Semaphore = app.state.codex_semaphore
     if semaphore.locked():
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS, "agent concurrency limit reached"
@@ -408,6 +424,153 @@ async def _codex_query_with_disconnect(
     watcher = asyncio.create_task(watch_disconnect())
     try:
         return await _codex_query(body, request)
+    except asyncio.CancelledError:
+        if client_gone and task.uncancel() == 0:
+            return Response(status_code=499)
+        raise
+    finally:
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
+
+
+async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
+    """Return cached readiness, running a prompt-free handshake when stale.
+
+    Returns:
+        Whether agy is enabled and its last handshake passed.
+    """
+    settings: Settings = app.state.settings
+    if not settings.agy_enabled:
+        return False
+    if time.monotonic() < app.state.agy_probe_expires:
+        return cast("bool", app.state.agy_healthy)
+    async with app.state.agy_probe_lock:
+        if time.monotonic() >= app.state.agy_probe_expires:
+
+            def operation() -> Coroutine[Any, Any, bool]:
+                return agy.probe(settings.agy_bin)
+
+            if lease is None:
+                semaphore: asyncio.Semaphore = app.state.agy_semaphore
+                if semaphore.locked():
+                    # Listing never fails or waits while a turn holds the slot.
+                    return cast("bool", app.state.agy_healthy)
+                async with _semaphore_slot(semaphore) as acquired:
+                    app.state.agy_healthy = await _timed_probe(
+                        app, acquired, operation, "agy"
+                    )
+            else:
+                app.state.agy_healthy = await _timed_probe(app, lease, operation, "agy")
+            app.state.agy_probe_expires = time.monotonic() + AGY_PROBE_TTL
+    return cast("bool", app.state.agy_healthy)
+
+
+async def _agy_query(  # ruff: ignore[complex-structure]
+    body: AgyQueryRequest, request: Request
+) -> dict[str, Any]:
+    """Run one agy turn; everything up to the slot is checked before spawn.
+
+    Returns:
+        The agy result envelope.
+
+    Raises:
+        HTTPException: On policy, admission, capacity, model, availability,
+            protocol or deadline failures.
+    """
+    settings: Settings = request.app.state.settings
+    anchors: Anchors = request.app.state.anchors
+    check_sandbox_opt_out(settings, sandbox=body.sandbox)
+    cwd = resolve_cwd(settings, body.cwd)
+    if body.sandbox:
+        check_agy_sandbox_cwd(cwd)
+    timeout = body.timeout_seconds or settings.max_timeout_seconds
+    if timeout > settings.max_timeout_seconds:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
+        )
+    if not settings.agy_enabled or (
+        time.monotonic() < request.app.state.agy_probe_expires
+        and not request.app.state.agy_healthy
+    ):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
+        )
+    admitted = anchors.admit(cwd)
+    handed_off = False
+    try:  # ruff: ignore[too-many-statements-in-try-clause]
+        check_space(settings, anchors, admitted)
+        async with _semaphore_slot(request.app.state.agy_semaphore) as lease:
+
+            async def execute() -> dict[str, Any]:
+                async with (
+                    request.app.state.jobs.workspace(cwd),
+                    turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                ):
+                    return await agy.run_agy(
+                        prompt=body.prompt,
+                        cwd=str(cwd),
+                        model=body.model or settings.agy_model,
+                        binary=settings.agy_bin,
+                        tmpdir=str(tmpdir),
+                        sandbox=body.sandbox,
+                    )
+
+            async with asyncio.timeout(timeout):
+                if not await _agy_available(request.app, lease=lease):
+                    raise HTTPException(  # ruff: ignore[raise-within-try]
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        "agy is disabled or unavailable",
+                    )
+                handed_off = True  # the detachable task now owns the descriptor
+                return await _await_codex(execute(), lease, on_done=admitted.close)
+    except TimeoutError as exc:
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT, "agent run timed out"
+        ) from exc
+    except HTTPException:
+        raise
+    except agy.AgyModelError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except agy.AgyUnavailableError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
+        ) from exc
+    except Exception as exc:
+        logger.exception("agy execution failed")
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY, "agent execution failed"
+        ) from exc
+    finally:
+        if not handed_off:
+            admitted.close()
+
+
+async def _with_disconnect(
+    request: Request, operation: Coroutine[Any, Any, T]
+) -> T | Response:
+    """Await an operation, answering 499 when the client disconnects.
+
+    Returns:
+        The operation result, or a 499 response after a disconnect.
+
+    Raises:
+        asyncio.CancelledError: If cancelled for another reason.
+    """
+    task = cast("asyncio.Task[object]", asyncio.current_task())
+    client_gone = False
+
+    async def watch_disconnect() -> None:
+        nonlocal client_gone
+        while not await request.is_disconnected():  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(DISCONNECT_POLL_INTERVAL)
+        client_gone = True
+        task.cancel()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        return await operation
     except asyncio.CancelledError:
         if client_gone and task.uncancel() == 0:
             return Response(status_code=499)
@@ -703,6 +866,18 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                     "streaming": False,
                 },
             },
+            "agy": {
+                "enabled": settings.agy_enabled,
+                "healthy": await _agy_available(app),
+                "default_model": settings.agy_model,
+                "version": agy.last_agent_version,
+                "supports": {
+                    "sandbox": True,
+                    "network_access": False,
+                    "rate_limits": False,
+                    "streaming": False,
+                },
+            },
         }
 
     @app.get(
@@ -894,13 +1069,13 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
         "/v1/query",
         dependencies=[Auth],
         response_model=Annotated[
-            QueryResponse | CodexQueryResponse | MuseQueryResponse,
+            QueryResponse | CodexQueryResponse | MuseQueryResponse | AgyQueryResponse,
             Field(discriminator="agent"),
         ],
     )
     async def run_query(  # ruff: ignore[complex-structure, too-many-statements, too-many-branches]  # pyright: ignore[reportUnusedFunction]
         body: Annotated[
-            QueryRequest | CodexQueryRequest | MuseQueryRequest,
+            QueryRequest | CodexQueryRequest | MuseQueryRequest | AgyQueryRequest,
             Field(discriminator="agent"),
         ],
         request: Request,
@@ -922,6 +1097,8 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
             return await _codex_query_with_disconnect(body, request)
         if isinstance(body, MuseQueryRequest):
             return await _muse_query_with_disconnect(body, request)
+        if isinstance(body, AgyQueryRequest):
+            return await _with_disconnect(request, _agy_query(body, request))
         settings: Settings = request.app.state.settings
         anchors: Anchors = request.app.state.anchors
         admitted, home, timeout, semaphore = await _prepare(
@@ -1013,6 +1190,7 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
             await app.state.jobs.stop()
             if _pump_tasks:
                 await asyncio.gather(*_pump_tasks, return_exceptions=True)
+            await agy.shutdown()
         finally:
             await app.state.anchors.aclose()
 
@@ -1023,7 +1201,7 @@ def _add_job_routes(app: FastAPI) -> None:
     @app.post("/v1/jobs", dependencies=[Auth], status_code=status.HTTP_202_ACCEPTED)
     async def submit_job(  # pyright: ignore[reportUnusedFunction]
         body: Annotated[
-            QueryRequest | CodexQueryRequest | MuseQueryRequest,
+            QueryRequest | CodexQueryRequest | MuseQueryRequest | AgyQueryRequest,
             Field(discriminator="agent"),
         ],
         request: Request,
@@ -1097,6 +1275,10 @@ def create_app(
     app.state.muse_probe_lock = asyncio.Lock()
     app.state.muse_probe_expires = 0.0
     app.state.muse_healthy = False
+    app.state.agy_semaphore = asyncio.Semaphore(settings.agy_max_concurrency)
+    app.state.agy_probe_lock = asyncio.Lock()
+    app.state.agy_probe_expires = 0.0
+    app.state.agy_healthy = False
     app.state.jobs = JobManager(app)
     _add_meta_routes(app, settings)
     _add_query_routes(app)

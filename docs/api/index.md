@@ -1,6 +1,6 @@
 # API Reference
 
-agsrv exposes a stateless REST API around the Claude, Codex and Muse SDKs:
+agsrv exposes a stateless REST API around the Claude, Codex and Muse SDKs and an opt-in agy ACP backend:
 
 - `GET /health`: readiness probe (no auth).
 - `GET /v1/info`: server defaults and limits.

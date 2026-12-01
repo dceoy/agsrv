@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from agsrv import agy
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _DEFAULT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
@@ -119,6 +122,11 @@ class Settings:
         muse_enabled: Whether Muse execution is enabled.
         muse_max_concurrency: Maximum number of simultaneous Muse runs.
         muse_model: Default model for Muse runs.
+        agy_bin: Antigravity executable run as ``agy acp``.
+        agy_enabled: Whether agy execution is enabled (opt-in).
+        agy_max_concurrency: Account-wide limit on simultaneous agy turns,
+            shared by queries and jobs.
+        agy_model: Default model for agy runs.
         jobs_db_path: Durable SQLite WAL database (single worker).
         jobs_max_pending: Maximum queued and running jobs.
         jobs_retention_seconds: Retention for completed jobs and deduplication keys.
@@ -147,6 +155,10 @@ class Settings:
     muse_enabled: bool = False
     muse_max_concurrency: int = 2
     muse_model: str | None = None
+    agy_bin: str = "agy"
+    agy_enabled: bool = False
+    agy_max_concurrency: int = 1
+    agy_model: str | None = None
     jobs_db_path: Path = field(
         default_factory=lambda: Path.home() / ".local/state/agsrv/jobs.sqlite3"
     )
@@ -166,7 +178,11 @@ class Settings:
             ValueError: If the root contains the service home, a threshold is
                 negative, or a staging path is relative.
         """
-        if Path.home().resolve().is_relative_to(self.workspace_root.resolve()):
+        root = self.workspace_root.resolve()
+        homes = [Path.home().resolve()]
+        with suppress(agy.AgyUnavailableError):
+            homes.append(agy.real_home().resolve())
+        if any(home.is_relative_to(root) for home in homes):
             msg = "AGSRV_WORKSPACE_ROOT must not contain the service home directory"
             raise ValueError(msg)
         for mount, stage in self.tmp_staging_dirs:
@@ -217,6 +233,10 @@ class Settings:
             muse_enabled=_env_bool("AGSRV_MUSE_ENABLED", default=False),
             muse_max_concurrency=int(os.environ.get("AGSRV_MUSE_MAX_CONCURRENCY", "2")),
             muse_model=os.environ.get("AGSRV_MUSE_MODEL"),
+            agy_bin=os.environ.get("AGSRV_AGY_BIN", "agy"),
+            agy_enabled=_env_bool("AGSRV_AGY_ENABLED", default=False),
+            agy_max_concurrency=int(os.environ.get("AGSRV_AGY_MAX_CONCURRENCY", "1")),
+            agy_model=os.environ.get("AGSRV_AGY_MODEL"),
             jobs_db_path=Path(
                 os.environ.get(
                     "AGSRV_JOBS_DB_PATH",
