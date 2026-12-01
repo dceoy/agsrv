@@ -765,6 +765,25 @@ async def test_terminate_escalates_and_shutdown(
 
 
 @pytest.mark.asyncio
+async def test_terminate_already_exited_process(tmp_path: Path) -> None:
+    """Terminating a child that already exited skips SIGTERM and discards it."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "pass",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+        cwd=tmp_path,
+    )
+    assert await process.wait() == 0
+    agy._active.add(process)
+    await agy._terminate(process)
+    assert process.returncode == 0
+    assert process not in agy._active
+
+
+@pytest.mark.asyncio
 async def test_close_finishes_cleanup_when_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
