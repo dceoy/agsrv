@@ -20,10 +20,15 @@ from uuid import uuid4
 
 from fastapi import HTTPException, status
 
-from agsrv import codex, muse
+from agsrv import agy, codex, muse
 from agsrv.claude import AgentExecutionError, build_options, collect_result
 from agsrv.sandbox import SandboxSetupError, service_home
-from agsrv.schemas import CodexQueryRequest, MuseQueryRequest, QueryRequest
+from agsrv.schemas import (
+    AgyQueryRequest,
+    CodexQueryRequest,
+    MuseQueryRequest,
+    QueryRequest,
+)
 from agsrv.security import (
     check_permission_mode,
     check_sandbox_cwd,
@@ -46,6 +51,7 @@ logger = logging.getLogger(__name__)
 TERMINAL = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
 RETRY_AFTER = {"Retry-After": "5"}
+AnyRequest = QueryRequest | CodexQueryRequest | MuseQueryRequest | AgyQueryRequest
 
 
 def _now() -> str:
@@ -62,7 +68,7 @@ def _principal(authorization: str | None) -> str:
     return hashlib.sha256((authorization or "anonymous").encode()).hexdigest()
 
 
-def _canonical(body: QueryRequest | CodexQueryRequest | MuseQueryRequest) -> str:
+def _canonical(body: AnyRequest) -> str:
     """Serialize validated requests in a stable canonical representation.
 
     Returns:
@@ -96,6 +102,7 @@ class JobManager:
             settings.max_concurrency
             + settings.codex_max_concurrency
             + settings.muse_max_concurrency
+            + settings.agy_max_concurrency
         )
         self.started = False
         self.stopping = False
@@ -176,9 +183,7 @@ class JobManager:
             (cutoff,),
         )
 
-    def _validate(
-        self, body: QueryRequest | CodexQueryRequest | MuseQueryRequest
-    ) -> Path:
+    def _validate(self, body: AnyRequest) -> Path:
         """Validate execution policy before creating a durable record.
 
         Returns:
@@ -210,7 +215,7 @@ class JobManager:
 
     def submit(
         self,
-        body: QueryRequest | CodexQueryRequest | MuseQueryRequest,
+        body: AnyRequest,
         authorization: str | None,
         idempotency_key: str | None,
     ) -> dict[str, Any]:
@@ -240,7 +245,7 @@ class JobManager:
 
     def _enqueue(
         self,
-        body: QueryRequest | CodexQueryRequest | MuseQueryRequest,
+        body: AnyRequest,
         authorization: str | None,
         idempotency_key: str | None,
         admitted: Admitted,
@@ -463,7 +468,7 @@ class JobManager:
 
     async def _execute(
         self,
-        body: QueryRequest | CodexQueryRequest | MuseQueryRequest,
+        body: AnyRequest,
         admitted: Admitted,
     ) -> dict[str, Any]:
         settings: Settings = self.app.state.settings
@@ -513,6 +518,23 @@ class JobManager:
                     binary=settings.codex_bin,
                     tmpdir=str(tmpdir),
                 )
+        if isinstance(body, AgyQueryRequest):
+            if not settings.agy_enabled:
+                msg = "agy unavailable"
+                raise agy.AgyUnavailableError(msg)
+            # The same semaphore bounds agy queries: one account-wide limit.
+            async with (
+                self.app.state.agy_semaphore,
+                turn_tmpdir(settings, anchors, admitted) as tmpdir,
+            ):
+                return await agy.run_agy(
+                    prompt=body.prompt,
+                    cwd=str(cwd),
+                    model=body.model or settings.agy_model,
+                    binary=settings.agy_bin,
+                    tmpdir=str(tmpdir),
+                    sandbox=body.sandbox,
+                )
         if not settings.muse_enabled:
             msg = "Muse unavailable"
             raise RuntimeError(msg)
@@ -533,7 +555,7 @@ class JobManager:
     async def _run(
         self,
         job_id: str,
-        body: QueryRequest | CodexQueryRequest | MuseQueryRequest,
+        body: AnyRequest,
         admitted: Admitted,
     ) -> None:
         cwd = admitted.path
@@ -566,6 +588,8 @@ class JobManager:
             self._finish(job_id, "failed", None, "sandbox_unavailable")
         except AgentExecutionError:
             self._finish(job_id, "failed", None, "agent_result_missing")
+        except agy.AgyError as exc:
+            self._finish(job_id, "failed", None, exc.job_error)
         except Exception:
             logger.exception("asynchronous agent job failed: %s", job_id)
             self._finish(job_id, "failed", None, "execution_failed")

@@ -113,6 +113,37 @@ class MuseQueryResponse(BaseModel):
     backend: dict[str, Any]
 
 
+class AgyQueryRequest(BaseModel):
+    """One ephemeral Antigravity (agy) ACP run."""
+
+    model_config = ConfigDict(extra="forbid")
+    agent: Literal["agy"]
+    prompt: str = Field(min_length=1)
+    model: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    )
+    cwd: str | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0)
+    include_messages: bool = True
+    sandbox: bool = True
+
+
+class AgyQueryResponse(BaseModel):
+    """Final agy result and backend metadata.
+
+    ``model`` is the model reported by agy, or ``None`` when unreported; the
+    requested model is in ``backend.requested_model``.
+    """
+
+    agent: Literal["agy"]
+    result: str | None
+    model: str | None
+    is_error: bool
+    duration_ms: int
+    usage: dict[str, Any] | None
+    backend: dict[str, Any]
+
+
 class InfoResponse(BaseModel):
     """Server capabilities and defaults."""
 

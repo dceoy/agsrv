@@ -1,6 +1,7 @@
 # agsrv
 
-HTTP API for remote Claude, Codex and Muse execution using their Python SDKs.
+HTTP API for remote Claude, Codex and Muse execution using their Python SDKs,
+plus an opt-in Antigravity (`agy`) backend over the Agent Client Protocol.
 
 [![CI](https://github.com/dceoy/agsrv/actions/workflows/ci.yml/badge.svg)](https://github.com/dceoy/agsrv/actions/workflows/ci.yml)
 
@@ -85,6 +86,10 @@ invalid (for example `AGSRV_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_MUSE_ENABLED`             | `false`                          | Enable Muse (disabled by default, requires login)        |
 | `AGSRV_MUSE_MAX_CONCURRENCY`     | `2`                              | Simultaneous Muse runs                                   |
 | `AGSRV_MUSE_MODEL`               | unset                            | Default model for Muse runs                              |
+| `AGSRV_AGY_ENABLED`              | `false`                          | Enable the agy ACP backend (opt-in, requires `agy` login) |
+| `AGSRV_AGY_BIN`                  | `agy`                            | `agy` executable run as `agy acp`                        |
+| `AGSRV_AGY_MODEL`                | unset                            | Default model; validated against the session's offered models |
+| `AGSRV_AGY_MAX_CONCURRENCY`      | `1`                              | Account-wide agy turns shared by queries and jobs        |
 | `AGSRV_TMP_MIN_FREE_BYTES`      | `536870912`                      | Minimum free bytes on /tmp; 0 disables the check |
 | `AGSRV_WORKSPACE_MIN_FREE_BYTES`| `1073741824`                     | Minimum free bytes on the workspace filesystem; 0 disables the check |
 | `AGSRV_DEFAULT_MODEL`            | unset (SDK default)              | Model used when a request omits `model`                  |
@@ -275,6 +280,23 @@ Muse requires the same SDK/host version coupling as Codex
 Sessions are memory-only (`--no-session-log`) and the backend fails closed when
 durability is not ephemeral. `GET /v1/agents` reports `muse` health with a
 cached probe and never leaks paths or credentials.
+
+agy runs (disabled unless `AGSRV_AGY_ENABLED=true` and the service user is
+logged in to `agy`) spawn one unmodified `agy acp` child per turn over stdio,
+with `--log-file` in the turn's private directory (also its `TMPDIR`) and
+`--sandbox` unless the request sends `"sandbox": false`. The child runs with
+the service user's **real** HOME (from the password database) so the official
+runtime uses its existing personal login; the Claude backend's cache/HOME
+redirection is never applied, and API-key or Vertex credentials are removed
+from the child environment. agsrv never handles agy tokens. Each child is
+initialized before use: a protocol-version mismatch or a missing required
+capability fails closed, while `agentInfo.version` drift (agy auto-updates) is
+recorded in `backend.version_drift` and accepted. Every
+`session/request_permission` is denied, `session/cancel` is sent on deadline,
+disconnect or job cancellation, and the child's process group is stopped and
+reaped after every turn. Completion is classified only from `stopReason` and
+JSON-RPC error codes. `--sandbox` containment has not been independently
+measured; keep the backend disabled until it has been for your deployment.
 
 ## Agent health and rate limits
 

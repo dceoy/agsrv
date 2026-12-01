@@ -1,0 +1,1185 @@
+"""Tests for the agy ACP backend with a scripted stdio peer."""
+
+# pyright: reportPrivateUsage=false
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pwd
+import signal
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agsrv import agy, main, sandbox
+from agsrv.config import Settings
+from agsrv.main import create_app
+from agsrv.schemas import AgyQueryRequest
+
+FAKE = Path(__file__).with_name("fake_agy.py")
+HEADERS = {"Authorization": "Bearer key"}
+REAL_HOME = pwd.getpwuid(os.geteuid()).pw_dir
+
+
+def _init(**overrides: Any) -> dict[str, Any]:  # ruff: ignore[any-type]
+    result: dict[str, Any] = {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": True,
+            "sessionCapabilities": {"close": {}, "resume": {}},
+        },
+        "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.21"},
+    }
+    result.update(overrides)
+    return result
+
+
+class Fake:
+    """Scripted ``agy`` executable and its observations."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Write the executable wrapper and private directories."""
+        self.monkeypatch = monkeypatch
+        self.record = tmp_path / "record.jsonl"
+        self.binary = tmp_path / "agy"
+        self.binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
+        self.binary.chmod(0o700)
+        self.cwd = tmp_path / "work"
+        self.cwd.mkdir()
+        self.tmpdir = tmp_path / "turn"
+        self.tmpdir.mkdir()
+        monkeypatch.setenv("FAKE_AGY_RECORD", str(self.record))
+
+    def scenario(self, name: str, **env: str) -> None:
+        """Select the peer behavior."""
+        self.monkeypatch.setenv("FAKE_AGY_SCENARIO", name)
+        for key, value in env.items():
+            self.monkeypatch.setenv(f"FAKE_AGY_{key.upper()}", value)
+
+    def entries(self, kind: str) -> list[Any]:
+        """Return recorded payloads of one kind."""
+        if not self.record.exists():
+            return []
+        lines = self.record.read_text(encoding="utf-8").splitlines()
+        return [
+            entry["payload"]
+            for entry in map(json.loads, lines)
+            if entry["kind"] == kind
+        ]
+
+    def methods(self) -> list[str]:
+        """Return the methods agsrv sent, in order."""
+        return [f["method"] for f in self.entries("frame") if "method" in f]
+
+    async def run(self, **kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type]
+        """Run one turn against the fake."""
+        options: dict[str, Any] = {
+            "prompt": "say hello",
+            "cwd": str(self.cwd),
+            "model": None,
+            "binary": str(self.binary),
+            "tmpdir": str(self.tmpdir),
+        }
+        options.update(kwargs)
+        return await agy.run_agy(**options)
+
+
+@pytest.fixture
+def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fake:
+    """Provide a scripted agy peer."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 2.0)
+    return Fake(tmp_path, monkeypatch)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+# --- handshake -----------------------------------------------------------------
+
+
+def test_version_drift_is_accepted_and_recorded() -> None:
+    """Installed 1.5.21 against recorded 1.5.18 passes and is flagged as drift."""
+    assert agy.RECORDED_AGENT_VERSION == "1.5.18"
+    handshake = agy.check_initialize(_init())
+    assert handshake.agent_version == "1.5.21"
+    assert handshake.version_drift is True
+    assert handshake.protocol_version == 1
+    same = agy.check_initialize(
+        _init(agentInfo={"name": "x", "version": agy.RECORDED_AGENT_VERSION})
+    )
+    assert same.version_drift is False
+    for version in ("1.6.0", "2.0.0"):
+        drifted = agy.check_initialize(_init(agentInfo={"version": version}))
+        assert drifted.agent_version == version
+
+
+def test_missing_agent_info_is_recorded_as_unknown() -> None:
+    """A missing version is recorded as unknown, not rejected."""
+    handshake = agy.check_initialize(_init(agentInfo="bad"))
+    assert handshake.agent_version is None
+    assert handshake.agent_name is None
+    assert handshake.version_drift is True
+
+
+@pytest.mark.parametrize("version", [2, 0, "1", 1.0, True, None])
+def test_protocol_mismatch_is_rejected(version: object) -> None:
+    """Any protocol version other than integer 1 fails closed."""
+    with pytest.raises(agy.AgyIncompatibleError, match="protocol version"):
+        agy.check_initialize(_init(protocolVersion=version))
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        None,
+        {},
+        {"sessionCapabilities": None},
+        {"sessionCapabilities": {"resume": {}}},
+        {"sessionCapabilities": {"close": True}},
+    ],
+)
+def test_missing_required_capability_is_rejected(capabilities: object) -> None:
+    """A missing ``sessionCapabilities.close`` fails closed."""
+    with pytest.raises(agy.AgyIncompatibleError, match="capabilities"):
+        agy.check_initialize(_init(agentCapabilities=capabilities))
+
+
+# --- permission policy --------------------------------------------------------
+
+
+def _option(option_id: object, kind: object) -> dict[str, object]:
+    return {"optionId": option_id, "name": "Reject", "kind": kind}
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (
+            [_option("allow", "allow_once"), _option("deny", "reject_once")],
+            "deny",
+        ),
+        (
+            [_option("always", "reject_always"), _option("once", "reject_once")],
+            "once",
+        ),
+        ([_option("a", "allow_always"), _option("r", "reject_always")], "r"),
+        # An ID shared by an approval is never selected.
+        ([_option("x", "allow_once"), _option("x", "reject_once")], None),
+        # Names and positions are ignored.
+        ([{"optionId": "y", "name": "Reject", "kind": "allow_once"}], None),
+        ([_option(7, "reject_once"), "junk", None], None),
+        ([], None),
+    ],
+)
+def test_deny_permission(options: list[object], expected: str | None) -> None:
+    """Only an unambiguous reject ID is selected; otherwise cancelled."""
+    response = agy.deny_permission({"options": options})
+    if expected is None:
+        assert response == {"outcome": {"outcome": "cancelled"}}
+    else:
+        assert response == {"outcome": {"outcome": "selected", "optionId": expected}}
+
+
+@pytest.mark.parametrize("params", [None, "x", {"options": "x"}, {}])
+def test_deny_permission_malformed(params: object) -> None:
+    """Malformed requests get the cancelled outcome."""
+    assert agy.deny_permission(params) == {"outcome": {"outcome": "cancelled"}}
+
+
+# --- helpers -------------------------------------------------------------------
+
+
+def test_normalize_usage() -> None:
+    """Usage keeps only integer token counts, in snake case."""
+    assert agy.normalize_usage({
+        "inputTokens": 1,
+        "outputTokens": 2,
+        "thoughtTokens": 3,
+        "totalTokens": 6,
+        "cachedReadTokens": True,
+        "extra": 9,
+    }) == {
+        "input_tokens": 1,
+        "output_tokens": 2,
+        "thought_tokens": 3,
+        "total_tokens": 6,
+    }
+    assert agy.normalize_usage(None) is None
+    assert agy.normalize_usage({"inputTokens": "1"}) is None
+
+
+def test_models_and_meta_model() -> None:
+    """Model discovery tolerates malformed shapes."""
+    assert agy._models({}) == (None, [])
+    assert agy._models({"models": {"currentModelId": 3, "availableModels": "x"}}) == (
+        None,
+        [],
+    )
+    assert agy._models({
+        "models": {
+            "currentModelId": "a",
+            "availableModels": [{"modelId": "a"}, {"modelId": 1}, "b"],
+        }
+    }) == ("a", ["a"])
+    assert agy._meta_model({}) is None
+    assert agy._meta_model({"_meta": {"model": "m"}}) == "m"
+    assert agy._meta_model({"_meta": {"antigravity": {"model": "n"}}}) == "n"
+    assert agy._meta_model({"_meta": {"antigravity": "x", "model": ""}}) is None
+
+
+def test_acp_args_never_auto_approve() -> None:
+    """The argv carries the private log file and never skips permissions."""
+    assert agy.acp_args("/p/log") == ["acp", "--log-file", "/p/log", "--sandbox"]
+    assert agy.acp_args("/p/log", sandbox=False) == ["acp", "--log-file", "/p/log"]
+    assert "--dangerously-skip-permissions" not in agy.acp_args("/p/log")
+
+
+def test_child_env_uses_real_home_without_service_home_redirection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The child gets the passwd HOME even if the server's HOME is redirected."""
+
+    def forbidden(*_args: object) -> object:
+        msg = "agy must not use the Claude HOME redirection"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(sandbox, "service_home", forbidden)
+    monkeypatch.setattr(sandbox, "sandbox_env", forbidden)
+    monkeypatch.setenv("HOME", "/redirected/home")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/c.json")
+    monkeypatch.setenv("AGSRV_API_KEY", "k")
+    env = agy.child_env("/private/tmp")
+    assert env["HOME"] == REAL_HOME
+    assert env["TMPDIR"] == "/private/tmp"
+    for name in ("GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGSRV_API_KEY"):
+        assert name not in env
+    assert "TMPDIR" not in agy.child_env(None) or os.environ.get("TMPDIR")
+
+
+def test_real_home_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown or relative passwd home fails closed."""
+
+    def missing(_uid: int) -> object:
+        raise KeyError(_uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", missing)
+    with pytest.raises(agy.AgyUnavailableError, match="unknown"):
+        agy.real_home()
+
+    class Entry:
+        pw_dir = "relative"
+
+    def relative(_uid: int) -> Entry:
+        return Entry()
+
+    monkeypatch.setattr(pwd, "getpwuid", relative)
+    with pytest.raises(agy.AgyUnavailableError, match="absolute"):
+        agy.real_home()
+
+
+# --- full turns over stdio -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_happy_path_turn_with_usage(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run initialize -> session/new -> session/prompt -> session/close, then reap."""
+    monkeypatch.setenv("HOME", "/redirected/home")
+    monkeypatch.setenv("GEMINI_API_KEY", "should-not-pass")
+    fake.scenario("ok")
+    result = await fake.run()
+    assert result == {
+        "agent": "agy",
+        "result": "Hello, world",
+        "model": "gemini-4-hydrogen-high",
+        "is_error": False,
+        "duration_ms": result["duration_ms"],
+        "usage": {
+            "input_tokens": 11,
+            "output_tokens": 7,
+            "thought_tokens": 3,
+            "total_tokens": 21,
+        },
+        "backend": {
+            "transport": "acp-stdio",
+            "stop_reason": "end_turn",
+            "error_code": None,
+            "requested_model": None,
+            "reported_model": "gemini-4-hydrogen-high",
+            "model_source": "session/new",
+            "agent_version": "1.5.21",
+            "recorded_agent_version": "1.5.18",
+            "version_drift": True,
+            "protocol_version": 1,
+            "permission_denials": 0,
+            "sandbox": True,
+        },
+    }
+    assert fake.methods() == [
+        "initialize",
+        "session/new",
+        "session/prompt",
+        "session/close",
+    ]
+    frames = fake.entries("frame")
+    init = frames[0]["params"]
+    assert init["protocolVersion"] == 1
+    assert init["clientCapabilities"] == {
+        "fs": {"readTextFile": False, "writeTextFile": False},
+        "terminal": False,
+    }
+    assert frames[1]["params"] == {"cwd": str(fake.cwd), "mcpServers": []}
+    assert frames[2]["params"]["prompt"] == [{"type": "text", "text": "say hello"}]
+    # Unadvertised client services are refused.
+    assert fake.entries("fs_response")[0]["error"]["code"] == -32601
+    (start,) = fake.entries("start")
+    assert start["argv"] == [
+        "acp",
+        "--log-file",
+        str(fake.tmpdir / "agy-acp.log"),
+        "--sandbox",
+    ]
+    assert start["cwd"] == str(fake.cwd)
+    assert start["home"] == REAL_HOME
+    assert start["tmpdir"] == str(fake.tmpdir)
+    assert start["gemini_api_key"] is None
+    assert start["pgid"] == start["pid"]  # own process group
+    assert not _alive(start["pid"])
+    assert not agy._active
+    assert agy.last_agent_version == "1.5.21"
+
+
+@pytest.mark.asyncio
+async def test_child_runs_with_real_home_not_service_home(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn never consults the Claude backend's HOME redirection."""
+
+    def forbidden(*_args: object) -> object:
+        msg = "agy must not use service_home()"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(sandbox, "service_home", forbidden)
+    monkeypatch.setattr(sandbox, "sandbox_env", forbidden)
+    monkeypatch.setattr("agsrv.main.service_home", forbidden)
+    monkeypatch.setenv("HOME", str(fake.cwd))
+    fake.scenario("ok")
+    result = await fake.run(sandbox=False)
+    assert result["is_error"] is False
+    assert result["backend"]["sandbox"] is False
+    (start,) = fake.entries("start")
+    assert start["home"] == REAL_HOME
+    assert start["home"] != str(fake.cwd)
+    assert "--sandbox" not in start["argv"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (
+            [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ],
+            {"outcome": {"outcome": "selected", "optionId": "deny"}},
+        ),
+        (
+            [{"optionId": "allow", "name": "Reject", "kind": "allow_always"}],
+            {"outcome": {"outcome": "cancelled"}},
+        ),
+        ("not-a-list", {"outcome": {"outcome": "cancelled"}}),
+    ],
+)
+async def test_permission_request_is_denied(
+    fake: Fake, options: object, expected: dict[str, Any]
+) -> None:
+    """Permission requests are answered negatively and the turn continues."""
+    fake.scenario("permission", options=json.dumps(options))
+    result = await fake.run()
+    (response,) = fake.entries("permission_response")
+    assert response["id"] == 900
+    assert response["result"] == expected
+    assert result["backend"]["permission_denials"] == 1
+    assert result["is_error"] is False
+
+
+@pytest.mark.asyncio
+async def test_cancellation_sends_session_cancel_and_confirms(
+    fake: Fake, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cancellation sends session/cancel, observes stopReason, then reaps."""
+    fake.scenario("cancel")
+    caplog.set_level("INFO", logger="agsrv.agy")
+    task = asyncio.create_task(fake.run())
+    for _ in range(200):
+        if "session/prompt" in fake.methods():
+            break
+        await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fake.methods()[-1] == "session/cancel"
+    assert fake.entries("frame")[-1]["params"] == {"sessionId": "sess-1"}
+    assert "stopReason 'cancelled'" in caplog.text
+    (start,) = fake.entries("start")
+    assert not _alive(start["pid"])
+
+
+@pytest.mark.asyncio
+async def test_ignored_cancellation_kills_after_grace(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An agent ignoring session/cancel is killed after the grace period."""
+    monkeypatch.setattr(agy, "CANCEL_GRACE_SECONDS", 0.2)
+    fake.scenario("ignore_cancel")
+    task = asyncio.create_task(fake.run())
+    for _ in range(200):
+        if "session/prompt" in fake.methods():
+            break
+        await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "did not confirm cancellation" in caplog.text
+    (start,) = fake.entries("start")
+    assert not _alive(start["pid"])
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_stop_reason_is_error(fake: Fake) -> None:
+    """A non-end_turn stop reason is a terminal failure, not a transport error."""
+    fake.scenario("ok", stop="max_tokens")
+    result = await fake.run()
+    assert result["is_error"] is True
+    assert result["backend"]["stop_reason"] == "max_tokens"
+
+
+@pytest.mark.asyncio
+async def test_prompt_rpc_error_is_terminal_failure(fake: Fake) -> None:
+    """A correlated JSON-RPC error is a terminal failure; messages are dropped."""
+    fake.scenario("prompt_error")
+    result = await fake.run()
+    assert result["is_error"] is True
+    assert result["backend"]["error_code"] == -32603
+    assert result["backend"]["stop_reason"] is None
+    assert result["usage"] is None
+    assert "secret" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["eof", "garbage", "no_stop"])
+async def test_transport_failures_raise_protocol_error(
+    fake: Fake, scenario: str
+) -> None:
+    """EOF, malformed frames and missing stop reasons are protocol errors."""
+    fake.scenario(scenario)
+    with pytest.raises(agy.AgyProtocolError):
+        await fake.run()
+    (start,) = fake.entries("start")
+    assert not _alive(start["pid"])
+
+
+@pytest.mark.asyncio
+async def test_auth_required_is_unavailable(fake: Fake) -> None:
+    """The structured auth-required code maps to unavailable; no prompt is sent."""
+    fake.scenario("auth")
+    with pytest.raises(agy.AgyUnavailableError, match="not logged in"):
+        await fake.run()
+    assert "session/prompt" not in fake.methods()
+
+
+@pytest.mark.asyncio
+async def test_protocol_mismatch_prevents_prompt_dispatch(fake: Fake) -> None:
+    """An incompatible child never receives session/new or a prompt."""
+    fake.scenario("ok", protocol="2")
+    with pytest.raises(agy.AgyIncompatibleError):
+        await fake.run()
+    assert fake.methods() == ["initialize"]
+
+
+@pytest.mark.asyncio
+async def test_missing_close_capability_prevents_prompt(fake: Fake) -> None:
+    """A child missing a required capability never receives a prompt."""
+    fake.scenario("no_close")
+    with pytest.raises(agy.AgyIncompatibleError):
+        await fake.run()
+    assert fake.methods() == ["initialize"]
+
+
+@pytest.mark.asyncio
+async def test_drifted_child_still_runs(fake: Fake) -> None:
+    """A newer patch version than recorded is accepted on each child."""
+    fake.scenario("ok", version="1.5.22")
+    result = await fake.run()
+    assert result["is_error"] is False
+    assert result["backend"]["agent_version"] == "1.5.22"
+    assert result["backend"]["version_drift"] is True
+
+
+@pytest.mark.asyncio
+async def test_model_override(fake: Fake) -> None:
+    """A requested, offered model is applied with session/set_model."""
+    fake.scenario("ok")
+    result = await fake.run(model="gemini-4-hydrogen-low")
+    assert "session/set_model" in fake.methods()
+    assert result["model"] == "gemini-4-hydrogen-low"
+    assert result["backend"]["requested_model"] == "gemini-4-hydrogen-low"
+    assert result["backend"]["model_source"] == "session/set_model"
+
+
+@pytest.mark.asyncio
+async def test_current_model_request_skips_set_model(fake: Fake) -> None:
+    """Requesting the current model needs no switch."""
+    fake.scenario("ok")
+    result = await fake.run(model="gemini-4-hydrogen-high")
+    assert "session/set_model" not in fake.methods()
+    assert result["backend"]["requested_model"] == "gemini-4-hydrogen-high"
+
+
+@pytest.mark.asyncio
+async def test_unoffered_model_is_rejected_before_prompt(fake: Fake) -> None:
+    """An unsupported model fails before any prompt is dispatched."""
+    fake.scenario("ok")
+    with pytest.raises(agy.AgyModelError):
+        await fake.run(model="gpt-9")
+    assert "session/prompt" not in fake.methods()
+
+
+@pytest.mark.asyncio
+async def test_session_without_model_fails_closed_before_prompt(fake: Fake) -> None:
+    """No current model (as observed without a login) dispatches no prompt."""
+    fake.scenario("no_models")
+    with pytest.raises(agy.AgyUnavailableError, match="no current model"):
+        await fake.run()
+    assert "session/prompt" not in fake.methods()
+
+
+@pytest.mark.asyncio
+async def test_prompt_meta_model_is_reported(fake: Fake) -> None:
+    """A model in prompt metadata is the reported model."""
+    fake.scenario("meta_model")
+    result = await fake.run()
+    assert result["model"] == "gemini-4-hydrogen-low"
+    assert result["backend"]["requested_model"] is None
+    assert result["backend"]["model_source"] == "session/prompt"
+
+
+@pytest.mark.asyncio
+async def test_helpers_in_process_group_are_reaped(fake: Fake) -> None:
+    """Helpers left in the child's process group do not survive the turn."""
+    fake.scenario("helper")
+    result = await fake.run()
+    assert result["is_error"] is False
+    (helper,) = fake.entries("helper")
+    for _ in range(100):
+        if not _alive(helper):
+            break
+        await asyncio.sleep(0.02)
+    assert not _alive(helper)
+
+
+@pytest.mark.asyncio
+async def test_probe(fake: Fake) -> None:
+    """The probe initializes without a session or prompt."""
+    fake.scenario("ok")
+    assert await agy.probe(str(fake.binary)) is True
+    assert fake.methods() == ["initialize"]
+    (start,) = fake.entries("start")
+    assert "--log-file" in start["argv"]
+    assert not Path(start["argv"][2]).parent.exists()  # private dir removed
+    fake.scenario("ok", protocol="2")
+    assert await agy.probe(str(fake.binary)) is False
+    assert await agy.probe(str(fake.binary.with_name("missing"))) is False
+
+
+# --- peer edge cases -------------------------------------------------------------
+
+
+class _Stdin:
+    def __init__(self, *, closing: bool = False, error: bool = False) -> None:
+        self.closing = closing
+        self.error = error
+        self.data = b""
+
+    def is_closing(self) -> bool:
+        return self.closing
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+    async def drain(self) -> None:
+        if self.error:
+            raise BrokenPipeError
+
+    def close(self) -> None:
+        self.closing = True
+
+
+class _Process:
+    def __init__(self, stdin: _Stdin | None, lines: list[bytes]) -> None:
+        self.stdin = stdin
+        self.stdout = asyncio.StreamReader()
+        for line in lines:
+            self.stdout.feed_data(line)
+        self.stdout.feed_eof()
+
+
+def _peer(stdin: _Stdin | None, lines: list[bytes] | None = None) -> agy._Peer:
+    return agy._Peer(_Process(stdin, lines or []))  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.asyncio
+async def test_peer_write_failures() -> None:
+    """Closed or broken stdin is a protocol error."""
+    for stdin in (None, _Stdin(closing=True), _Stdin(error=True)):
+        with pytest.raises(agy.AgyProtocolError, match="stdin"):
+            await _peer(stdin).notify("x", {})
+
+
+def _line(message: dict[str, Any]) -> bytes:
+    return json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n"
+
+
+@pytest.mark.asyncio
+async def test_peer_frames_and_failures() -> None:
+    """Edge frames resolve, ignore or fail pending requests without escaping."""
+    stdin = _Stdin()
+    lines = [
+        b"\n",
+        b'{"jsonrpc":"2.0","method":"session/update","params":"x"}\n',
+        b'{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s"}}\n',
+        _line({"method": "session/update", "params": {"sessionId": "s", "update": 1}}),
+        _line({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "image"},
+                },
+            },
+        }),
+        b'{"jsonrpc":"2.0","method":"other/notification"}\n',
+        b'{"jsonrpc":"2.0","id":"str","result":{}}\n',
+        b'{"jsonrpc":"2.0","id":1,"error":"bad"}\n',
+        b'{"jsonrpc":"2.0","id":1,"result":{}}\n',
+        b'{"jsonrpc":"2.0","id":2,"result":null}\n',
+        b'{"jsonrpc":"2.0","id":3,"result":[1]}\n',
+        b"[1]\n",
+    ]
+    peer = _peer(stdin, lines)
+    peer.session_id = "s"
+    first = asyncio.ensure_future(peer.request("a", {}))
+    second = asyncio.ensure_future(peer.request("b", {}))
+    third = asyncio.ensure_future(peer.request("c", {}))
+    fourth = asyncio.ensure_future(peer.request("d", {}))
+    await asyncio.sleep(0)
+    peer.start()
+    with pytest.raises(agy.AgyRpcError) as excinfo:
+        await first
+    assert excinfo.value.code is None
+    assert await second == {}
+    with pytest.raises(agy.AgyProtocolError, match="not an object"):
+        await third
+    with pytest.raises(agy.AgyProtocolError, match="non-object"):
+        await fourth
+    with pytest.raises(agy.AgyProtocolError):
+        await peer.request("late", {})
+    await peer.stop()
+    assert peer.chunks == []
+    await _peer(_Stdin()).stop()  # never started
+
+
+@pytest.mark.asyncio
+async def test_peer_unexpected_read_error_fails_pending() -> None:
+    """Undecodable frames fail pending requests instead of escaping."""
+    peer = _peer(_Stdin(), [b"\xff\xfe\n"])
+    pending = asyncio.ensure_future(peer.request("a", {}))
+    await asyncio.sleep(0)
+    peer.start()
+    with pytest.raises(agy.AgyProtocolError, match="stream failed"):
+        await pending
+    await peer.stop()
+
+
+@pytest.mark.asyncio
+async def test_new_session_errors() -> None:
+    """Non-auth errors propagate; a missing session ID is a protocol error."""
+    peer = agy._Peer.__new__(agy._Peer)
+
+    async def rpc_error(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+        await asyncio.sleep(0)
+        method = "session/new"
+        raise agy.AgyRpcError(method, -32603)
+
+    async def no_id(_method: str, _params: dict[str, Any]) -> dict[str, Any]:
+        await asyncio.sleep(0)
+        return {"sessionId": ""}
+
+    peer.request = rpc_error  # type: ignore[method-assign]
+    with pytest.raises(agy.AgyRpcError):
+        await agy._new_session(peer, "/w")
+    peer.request = no_id  # type: ignore[method-assign]
+    with pytest.raises(agy.AgyProtocolError, match="sessionId"):
+        await agy._new_session(peer, "/w")
+
+
+@pytest.mark.asyncio
+async def test_terminate_escalates_and_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child ignoring SIGTERM is killed; shutdown reaps active children."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.2)
+    script = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    script += "print('ready', flush=True); time.sleep(60)"
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+        cwd=tmp_path,
+    )
+    assert process.stdout is not None
+    await process.stdout.readline()
+    agy._active.add(process)
+    await agy.shutdown()
+    assert process.returncode == -signal.SIGKILL
+    assert not agy._active
+
+
+@pytest.mark.asyncio
+async def test_close_finishes_cleanup_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cleanup completes even if the caller is cancelled meanwhile."""
+    finished = asyncio.Event()
+
+    async def slow_terminate(_process: object) -> None:
+        await asyncio.sleep(0.05)
+        finished.set()
+
+    monkeypatch.setattr(agy, "_terminate", slow_terminate)
+    task = asyncio.create_task(agy._close(object(), None))  # pyright: ignore[reportArgumentType]
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancel_turn_survives_closed_stdin(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed session/cancel still waits for, then gives up on, the prompt."""
+    loop = asyncio.get_running_loop()
+    prompt: asyncio.Future[dict[str, Any]] = loop.create_future()
+    prompt.set_exception(agy.AgyProtocolError("gone"))
+    await agy._cancel_turn(_peer(None), "s", prompt)
+    assert "did not confirm" in caplog.text
+
+
+# --- API wiring ------------------------------------------------------------------
+
+RESULT = {
+    "agent": "agy",
+    "result": "ok",
+    "model": "gemini-4-hydrogen-high",
+    "is_error": False,
+    "duration_ms": 1,
+    "usage": {"input_tokens": 1},
+    "backend": {"requested_model": None, "reported_model": "gemini-4-hydrogen-high"},
+}
+
+
+def _app(tmp_path: Path, **overrides: Any) -> Any:  # ruff: ignore[any-type]
+    options: dict[str, Any] = {
+        "api_key": "key",
+        "workspace_root": tmp_path,
+        "agy_enabled": True,
+    }
+    options.update(overrides)
+    return create_app(Settings(**options))
+
+
+def test_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The agy backend is disabled by default with a single slot."""
+    settings = Settings()
+    assert settings.agy_enabled is False
+    assert settings.agy_max_concurrency == 1
+    assert settings.agy_bin == "agy"
+    assert settings.agy_model is None
+    monkeypatch.setenv("AGSRV_AGY_ENABLED", "true")
+    monkeypatch.setenv("AGSRV_AGY_BIN", "/opt/agy")
+    monkeypatch.setenv("AGSRV_AGY_MODEL", "gemini-4-hydrogen-low")
+    monkeypatch.setenv("AGSRV_AGY_MAX_CONCURRENCY", "2")
+    env = Settings.from_env()
+    assert env.agy_enabled is True
+    assert env.agy_bin == "/opt/agy"
+    assert env.agy_model == "gemini-4-hydrogen-low"
+    assert env.agy_max_concurrency == 2
+
+
+def test_query_success_and_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A query runs one turn with request and default settings."""
+    probe = AsyncMock(return_value=True)
+    run = AsyncMock(return_value=RESULT)
+    monkeypatch.setattr(agy, "probe", probe)
+    monkeypatch.setattr(agy, "run_agy", run)
+    app = _app(tmp_path, agy_model="gemini-4-hydrogen-low", agy_bin="/opt/agy")
+    client = TestClient(app)
+    agents = client.get("/v1/agents", headers=HEADERS).json()["agy"]
+    assert agents["enabled"] is True
+    assert agents["healthy"] is True
+    assert agents["default_model"] == "gemini-4-hydrogen-low"
+    assert agents["supports"] == {
+        "sandbox": True,
+        "network_access": False,
+        "rate_limits": False,
+        "streaming": False,
+    }
+    response = client.post(
+        "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+    )
+    assert response.status_code == 200
+    assert response.json() == RESULT
+    kwargs = run.await_args.kwargs  # pyright: ignore[reportOptionalMemberAccess]
+    assert kwargs["model"] == "gemini-4-hydrogen-low"
+    assert kwargs["binary"] == "/opt/agy"
+    assert kwargs["sandbox"] is True
+    assert kwargs["cwd"] == str(tmp_path)
+    assert run.await_count == 1
+    assert probe.await_count == 1  # cached for the query
+    response = client.post(
+        "/v1/query",
+        headers=HEADERS,
+        json={"agent": "agy", "prompt": "hi", "sandbox": False, "model": "m-1"},
+    )
+    assert response.status_code == 200
+    kwargs = run.await_args.kwargs  # pyright: ignore[reportOptionalMemberAccess]
+    assert kwargs["sandbox"] is False
+    assert kwargs["model"] == "m-1"
+
+
+def test_query_disabled_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With defaults, agy is disabled and never spawned."""
+    run = AsyncMock(return_value=RESULT)
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(agy, "run_agy", run)
+    monkeypatch.setattr(agy, "probe", probe)
+    client = TestClient(create_app(Settings(api_key="key", workspace_root=tmp_path)))
+    agents = client.get("/v1/agents", headers=HEADERS).json()["agy"]
+    assert agents == {
+        "enabled": False,
+        "healthy": False,
+        "default_model": None,
+        "version": agents["version"],
+        "supports": agents["supports"],
+    }
+    response = client.post(
+        "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+    )
+    assert response.status_code == 503
+    run.assert_not_awaited()
+    probe.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("api_key", "x"),
+        ("env", {"HOME": "/x"}),
+        ("transport", "cli"),
+        ("args", ["--dangerously-skip-permissions"]),
+        ("model", "bad model!"),
+        ("session_id", "s"),
+    ],
+)
+def test_query_rejects_unknown_and_invalid_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    """Credentials, launcher arguments and invalid models are rejected."""
+    run = AsyncMock(return_value=RESULT)
+    monkeypatch.setattr(agy, "run_agy", run)
+    client = TestClient(_app(tmp_path))
+    body = {"agent": "agy", "prompt": "hi", field: value}
+    assert client.post("/v1/query", headers=HEADERS, json=body).status_code == 422
+    run.assert_not_awaited()
+
+
+def test_query_policy_checks_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forbidden sandbox settings, bad timeouts and full disks spawn nothing."""
+    run = AsyncMock(return_value=RESULT)
+    monkeypatch.setattr(agy, "run_agy", run)
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    client = TestClient(_app(tmp_path, allow_unsandboxed=False, max_timeout_seconds=5))
+    body = {"agent": "agy", "prompt": "hi"}
+    response = client.post(
+        "/v1/query", headers=HEADERS, json={**body, "sandbox": False}
+    )
+    assert response.status_code == 403
+    response = client.post(
+        "/v1/query", headers=HEADERS, json={**body, "timeout_seconds": 10}
+    )
+    assert response.status_code == 400
+
+    def full(_target: object) -> os.statvfs_result:
+        return os.statvfs_result((1,) * 10)
+
+    monkeypatch.setattr(os, "fstatvfs", full)
+    monkeypatch.setattr(os, "statvfs", full)
+    assert client.post("/v1/query", headers=HEADERS, json=body).status_code == 503
+    run.assert_not_awaited()
+
+
+def test_query_probe_failure_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unhealthy probe is cached and rejects queries without spawning."""
+    run = AsyncMock(return_value=RESULT)
+    probe = AsyncMock(return_value=False)
+    monkeypatch.setattr(agy, "run_agy", run)
+    monkeypatch.setattr(agy, "probe", probe)
+    client = TestClient(_app(tmp_path))
+    body = {"agent": "agy", "prompt": "hi"}
+    assert client.post("/v1/query", headers=HEADERS, json=body).status_code == 503
+    assert client.post("/v1/query", headers=HEADERS, json=body).status_code == 503
+    assert probe.await_count == 1
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (agy.AgyModelError("model"), 400),
+        (agy.AgyIncompatibleError("version"), 503),
+        (agy.AgyProtocolError("eof"), 502),
+        (RuntimeError("boom"), 502),
+    ],
+)
+def test_query_error_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, code: int
+) -> None:
+    """Backend failures map to the specified HTTP statuses."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(agy, "run_agy", AsyncMock(side_effect=error))
+    client = TestClient(_app(tmp_path))
+    response = client.post(
+        "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+    )
+    assert response.status_code == code
+
+
+def test_query_timeout_504(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline returns 504 and the slot is held until cleanup ends."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    cleaned = asyncio.Event()
+
+    async def slow(**_kwargs: object) -> dict[str, Any]:
+        try:
+            await asyncio.sleep(10)
+        finally:
+            cleaned.set()
+        return RESULT
+
+    monkeypatch.setattr(agy, "run_agy", slow)
+    app = _app(tmp_path)
+    client = TestClient(app)
+    response = client.post(
+        "/v1/query",
+        headers=HEADERS,
+        json={"agent": "agy", "prompt": "hi", "timeout_seconds": 0.1},
+    )
+    assert response.status_code == 504
+
+
+@pytest.mark.asyncio
+async def test_query_capacity_shared_with_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One slot is shared: a running job makes a query 429, then frees it."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    gate = asyncio.Event()
+    calls = 0
+
+    async def held(**_kwargs: object) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+        return RESULT
+
+    monkeypatch.setattr(agy, "run_agy", held)
+    app = _app(tmp_path)
+    manager = app.state.jobs
+    manager.start()
+    job = manager.submit(AgyQueryRequest(agent="agy", prompt="hi"), "Bearer key", None)
+    for _ in range(100):
+        if app.state.agy_semaphore.locked():
+            break
+        await asyncio.sleep(0.01)
+    assert app.state.agy_semaphore.locked()
+    request = _FakeRequest(app)
+    body = AgyQueryRequest(agent="agy", prompt="hi", cwd=str(_other(tmp_path)))
+    with pytest.raises(main.HTTPException) as excinfo:
+        await main._agy_query(body, request)  # pyright: ignore[reportArgumentType]
+    assert excinfo.value.status_code == 429
+    # Discovery serves the cached value instead of waiting for the slot.
+    app.state.agy_probe_expires = 0
+    app.state.agy_healthy = True
+    assert await main._agy_available(app) is True
+    gate.set()
+    await asyncio.wait_for(manager.tasks[job["job_id"]], 2)
+    assert manager.get(job["job_id"], "Bearer key")["status"] == "succeeded"
+    assert calls == 1
+    await manager.stop()
+
+
+def _other(tmp_path: Path) -> Path:
+    other = tmp_path / "other"
+    other.mkdir(exist_ok=True)
+    return other
+
+
+class _FakeRequest:
+    def __init__(self, app: Any) -> None:  # ruff: ignore[any-type]
+        self.app = app
+
+    async def is_disconnected(self) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_query_disconnect_returns_499(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client disconnect cancels the turn and answers 499."""
+    app = _app(tmp_path)
+
+    class Gone(_FakeRequest):
+        async def is_disconnected(self) -> bool:
+            return True
+
+    async def forever() -> dict[str, Any]:
+        await asyncio.sleep(10)
+        return RESULT
+
+    response = await main._with_disconnect(Gone(app), forever())  # pyright: ignore[reportArgumentType]
+    assert getattr(response, "status_code", None) == 499
+
+    async def cancelled() -> dict[str, Any]:
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await main._with_disconnect(_FakeRequest(app), cancelled())  # pyright: ignore[reportArgumentType]
+    _ = monkeypatch
+
+
+@pytest.mark.asyncio
+async def test_probe_coalesces_and_lease_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent readiness checks share one probe; a held lease is reused."""
+    calls = 0
+
+    async def probe(_binary: str) -> bool:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(agy, "probe", probe)
+    app = _app(tmp_path)
+    results = await asyncio.gather(main._agy_available(app), main._agy_available(app))
+    assert results == [True, True]
+    assert calls == 1
+    app.state.agy_probe_expires = 0
+    async with main._semaphore_slot(app.state.agy_semaphore) as lease:
+        assert await main._agy_available(app, lease=lease) is True
+    assert calls == 2
+    assert not app.state.agy_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_jobs_run_agy_and_map_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Jobs share the runner, persist results and map backend errors."""
+    run = AsyncMock(return_value=RESULT)
+    monkeypatch.setattr(agy, "run_agy", run)
+    app = _app(tmp_path, agy_model="gemini-4-hydrogen-low")
+    manager = app.state.jobs
+    manager.start()
+    body = AgyQueryRequest(agent="agy", prompt="hi", sandbox=False)
+    job = manager.submit(body, "Bearer key", "key-1")
+    await asyncio.wait_for(manager.tasks[job["job_id"]], 2)
+    assert manager.get(job["job_id"], "Bearer key")["result"] == RESULT
+    assert run.await_args.kwargs["sandbox"] is False  # pyright: ignore[reportOptionalMemberAccess]
+    assert run.await_args.kwargs["model"] == "gemini-4-hydrogen-low"  # pyright: ignore[reportOptionalMemberAccess]
+    # Replaying the idempotency key never dispatches another prompt.
+    replay = manager.submit(body, "Bearer key", "key-1")
+    assert replay["job_id"] == job["job_id"]
+    assert run.await_count == 1
+    for error, code in (
+        (agy.AgyModelError("m"), "model_unsupported"),
+        (agy.AgyUnavailableError("u"), "agent_unavailable"),
+        (agy.AgyProtocolError("p"), "agent_protocol_error"),
+    ):
+        monkeypatch.setattr(agy, "run_agy", AsyncMock(side_effect=error))
+        failed = manager.submit(body, "Bearer key", None)
+        await asyncio.wait_for(manager.tasks[failed["job_id"]], 2)
+        record = manager.get(failed["job_id"], "Bearer key")
+        assert record["status"] == "failed"
+        assert record["error"]["code"] == code
+    app.state.settings = replace(app.state.settings, agy_enabled=False)
+    disabled = manager.submit(body, "Bearer key", None)
+    await asyncio.wait_for(manager.tasks[disabled["job_id"]], 2)
+    assert manager.get(disabled["job_id"], "Bearer key")["error"]["code"] == (
+        "agent_unavailable"
+    )
+    await manager.stop()
+
+
+def test_job_rejects_forbidden_sandbox(tmp_path: Path) -> None:
+    """Jobs apply the sandbox policy before creating a record."""
+    client = TestClient(_app(tmp_path, allow_unsandboxed=False))
+    response = client.post(
+        "/v1/jobs",
+        headers=HEADERS,
+        json={"agent": "agy", "prompt": "hi", "sandbox": False},
+    )
+    assert response.status_code == 403
+
+
+def test_lifespan_shuts_down_agy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """App shutdown stops active agy children."""
+    shutdown = AsyncMock()
+    monkeypatch.setattr(agy, "shutdown", shutdown)
+    with TestClient(_app(tmp_path)):
+        pass
+    shutdown.assert_awaited_once()

@@ -220,13 +220,62 @@ SDK version (`muse-code-sdk==1.4.24` with `muse 1.4.24`); upgrade them
 together. There is no streaming variant for any agent; all queries are
 request/response.
 
+### agy requests
+
+```json
+{ "agent": "agy", "prompt": "Summarize this project", "cwd": ".",
+  "model": null, "timeout_seconds": 300, "sandbox": true }
+```
+
+Each turn spawns one `agy acp` child (ACP over stdio), runs `initialize`,
+`session/new` and one `session/prompt` on a fresh session, then closes the
+session and stops and reaps the child's process group. The child uses the
+service user's real HOME so the official runtime's personal login is used;
+no credentials, launcher arguments or environment overrides are accepted
+(unknown fields are rejected with 422). `model` must be one of the models the
+session offers (otherwise 400 before any prompt); `AGSRV_AGY_MODEL` supplies a
+default. `sandbox` (default `true`) adds `--sandbox`; `false` is rejected with
+403 when `AGSRV_ALLOW_UNSANDBOXED=false`. All permission requests are denied.
+
+The response uses the non-Claude envelope:
+
+```json
+{ "agent": "agy", "result": "...", "model": "gemini-4-hydrogen-high",
+  "is_error": false, "duration_ms": 8123,
+  "usage": { "input_tokens": 11, "output_tokens": 7, "thought_tokens": 3,
+             "total_tokens": 21 },
+  "backend": { "transport": "acp-stdio", "stop_reason": "end_turn",
+               "error_code": null, "requested_model": null,
+               "reported_model": "gemini-4-hydrogen-high",
+               "model_source": "session/new", "agent_version": "1.5.21",
+               "recorded_agent_version": "1.5.18", "version_drift": true,
+               "protocol_version": 1, "permission_denials": 0,
+               "sandbox": true } }
+```
+
+`model` is the model reported by agy (`null` when unreported); the requested
+model is `backend.requested_model`. `usage` comes from the `session/prompt`
+response (`null` when unreported). A `stopReason` other than `end_turn`, or a
+JSON-RPC error answering the prompt, is a terminal failure: 200 with
+`is_error: true`. A transport or protocol failure without a terminal result
+(including unexpected EOF) is 502 and is never replayed; the deadline is 504
+after `session/cancel`; an incompatible handshake or a missing login is 503.
+Durable jobs persist the same envelope; their error codes add
+`agent_protocol_error`, `agent_unavailable` and `model_unsupported`. The
+backend is disabled by default (`AGSRV_AGY_ENABLED=false`) and limited to one
+active turn across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=1`). There is
+no agy rate-limits route.
+
 ## `GET /v1/agents`
 
-Returns `claude`, `codex` and `muse` objects with `enabled`, `healthy`, `default_model`,
+Returns `claude`, `codex`, `muse` and `agy` objects with `enabled`, `healthy`, `default_model`,
 and `supports` flags for `sandbox`, `network_access`, `rate_limits`, and
 `streaming`. For Muse, `supports.sandbox` means the backend honours the
 per-request `sandbox` field (sandboxed by default, opt-out with `false`); it
-does not mean every turn is sandboxed. Claude and Codex health probes are cached for approximately 30 seconds. Muse initialization follows the same cached (~30s) probe pattern, checking ephemeral durability and sandbox availability. Claude uses the local `/usage` command, without consuming tokens or allowance.
+does not mean every turn is sandboxed. The `agy` entry also reports
+`version`, the last observed `agentInfo.version`; its health is a cached
+(~30 s) prompt-free `initialize` on a fresh child, and while its single slot is
+busy the last cached value is served. Claude and Codex health probes are cached for approximately 30 seconds. Muse initialization follows the same cached (~30s) probe pattern, checking ephemeral durability and sandbox availability. Claude uses the local `/usage` command, without consuming tokens or allowance.
 
 Claude is `healthy` when the CLI is spawnable, the ephemeral `/usage` run does not
 return an error result, and the bundled CLI's `auth status` reports
