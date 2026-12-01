@@ -10,6 +10,7 @@ import os
 import pwd
 import signal
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1202,3 +1203,177 @@ def test_lifespan_shuts_down_agy(
     with TestClient(_app(tmp_path)):
         pass
     shutdown.assert_awaited_once()
+
+
+def test_sandbox_checks_use_real_home_under_redirected_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sandboxed agy queries and jobs consult real_home(), not HOME."""
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    real_home_dir = tmp_path / "real_home"
+    real_home_dir.mkdir()
+    monkeypatch.setattr(agy, "real_home", lambda: real_home_dir)
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    run = AsyncMock(return_value=RESULT)
+    monkeypatch.setattr(agy, "run_agy", run)
+
+    def forbidden(*_args: object) -> object:
+        msg = "agy must not consult service_home()"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("agsrv.security.service_home", forbidden)
+    # Build the app before redirecting HOME into the workspace so Settings
+    # still validates Path.home(), then redirect HOME to overlap cwd.
+    app = _app(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    with TestClient(app) as client:
+        query_resp = client.post(
+            "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+        )
+        assert query_resp.status_code == 200
+        assert run.await_args is not None
+        assert run.await_args.kwargs["sandbox"] is True
+
+        job_resp = client.post(
+            "/v1/jobs", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+        )
+        assert job_resp.status_code == 202
+        job_id = job_resp.json()["job_id"]
+        status_resp: dict[str, Any] = {}
+        for _ in range(100):
+            status_resp = client.get(f"/v1/jobs/{job_id}", headers=HEADERS).json()
+            if status_resp["status"] == "succeeded":
+                break
+            time.sleep(0.01)
+        assert status_resp["status"] == "succeeded"
+
+        # Empty/relative HOME still does not break sandboxed agy requests.
+        monkeypatch.setenv("HOME", "relative/home")
+        assert (
+            client.post(
+                "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+            ).status_code
+            == 200
+        )
+
+        # Unresolvable real_home() fails closed with 503 before spawn.
+        def missing_home() -> Path:
+            msg = "unknown uid"
+            raise agy.AgyUnavailableError(msg)
+
+        monkeypatch.setattr(agy, "real_home", missing_home)
+        before_calls = run.await_count
+        assert (
+            client.post(
+                "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+            ).status_code
+            == 503
+        )
+        assert (
+            client.post(
+                "/v1/jobs", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+            ).status_code
+            == 503
+        )
+        assert run.await_count == before_calls
+
+    # cwd overlapping real_home()/.cache is rejected with 403 even when HOME
+    # is redirected elsewhere.
+    real_cache = real_home_dir / ".cache"
+    real_cache.mkdir()
+    monkeypatch.setattr(agy, "real_home", lambda: real_home_dir)
+    monkeypatch.setenv("HOME", str(tmp_path / "other_home"))
+    cache_app = _app(real_cache)
+    with TestClient(cache_app) as client:
+        assert (
+            client.post(
+                "/v1/query", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/v1/jobs", headers=HEADERS, json={"agent": "agy", "prompt": "hi"}
+            ).status_code
+            == 403
+        )
+
+
+def test_settings_guards_real_home_when_home_redirected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Settings rejects workspace_root containing real_home(), if resolvable."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "redirected_home"))
+    monkeypatch.setattr(agy, "real_home", lambda: workspace / "real_home")
+    with pytest.raises(
+        ValueError,
+        match="AGSRV_WORKSPACE_ROOT must not contain the service home directory",
+    ):
+        Settings(api_key="key", workspace_root=workspace)
+
+    def unavailable() -> Path:
+        msg = "unknown uid"
+        raise agy.AgyUnavailableError(msg)
+
+    monkeypatch.setattr(agy, "real_home", unavailable)
+    settings = Settings(api_key="key", workspace_root=workspace)
+    assert settings.workspace_root == workspace
+
+
+@pytest.mark.asyncio
+async def test_lifespan_stops_jobs_and_pumps_before_agy_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lifespan stops jobs and drains detached pumps before agy.shutdown()."""
+    order: list[str] = []
+    app = _app(tmp_path)
+    original_stop = app.state.jobs.stop
+
+    async def tracked_stop() -> None:
+        order.append("jobs.stop")
+        await original_stop()
+
+    monkeypatch.setattr(app.state.jobs, "stop", tracked_stop)
+    monkeypatch.setattr(
+        agy, "shutdown", AsyncMock(side_effect=lambda: order.append("agy.shutdown"))
+    )
+
+    async def pump() -> None:
+        await asyncio.sleep(0)
+        order.append("pump_done")
+
+    async with main._lifespan(app):
+        task = asyncio.create_task(pump())
+        main._pump_tasks.add(task)
+        task.add_done_callback(main._pump_tasks.discard)
+
+    assert order == ["jobs.stop", "pump_done", "agy.shutdown"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_interrupts_active_agy_job_cleanly(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Graceful shutdown sends session/cancel and marks active jobs interrupted."""
+    fake.scenario("cancel")
+    app = _app(fake.cwd, agy_bin=fake.binary, agy_max_concurrency=2)
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    async with main._lifespan(app):
+        job = app.state.jobs.submit(
+            AgyQueryRequest(agent="agy", prompt="hi", sandbox=False),
+            "Bearer key",
+            "idem-shutdown",
+        )
+        for _ in range(200):
+            if "session/prompt" in fake.methods():
+                break
+            await asyncio.sleep(0.02)
+        assert "session/prompt" in fake.methods()
+
+    assert "session/cancel" in fake.methods()
+    record = app.state.jobs.get(job["job_id"], "Bearer key")
+    assert record["status"] == "interrupted"
+    assert record["error"]["code"] == "server_interrupted"

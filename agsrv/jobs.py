@@ -30,6 +30,7 @@ from agsrv.schemas import (
     QueryRequest,
 )
 from agsrv.security import (
+    check_agy_sandbox_cwd,
     check_permission_mode,
     check_sandbox_cwd,
     check_sandbox_opt_out,
@@ -210,7 +211,10 @@ class JobManager:
         else:
             check_sandbox_opt_out(settings, sandbox=body.sandbox)
         if body.sandbox:
-            check_sandbox_cwd(cwd)
+            if isinstance(body, AgyQueryRequest):
+                check_agy_sandbox_cwd(cwd)
+            else:
+                check_sandbox_cwd(cwd)
         return cwd
 
     def submit(

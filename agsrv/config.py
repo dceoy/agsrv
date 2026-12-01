@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from agsrv import agy
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _DEFAULT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
@@ -175,7 +178,11 @@ class Settings:
             ValueError: If the root contains the service home, a threshold is
                 negative, or a staging path is relative.
         """
-        if Path.home().resolve().is_relative_to(self.workspace_root.resolve()):
+        root = self.workspace_root.resolve()
+        homes = [Path.home().resolve()]
+        with suppress(agy.AgyUnavailableError):
+            homes.append(agy.real_home().resolve())
+        if any(home.is_relative_to(root) for home in homes):
             msg = "AGSRV_WORKSPACE_ROOT must not contain the service home directory"
             raise ValueError(msg)
         for mount, stage in self.tmp_staging_dirs:

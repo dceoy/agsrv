@@ -38,6 +38,7 @@ from agsrv.schemas import (
 )
 from agsrv.security import (
     auth_dependency,
+    check_agy_sandbox_cwd,
     check_permission_mode,
     check_sandbox_cwd,
     check_sandbox_opt_out,
@@ -482,7 +483,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
     check_sandbox_opt_out(settings, sandbox=body.sandbox)
     cwd = resolve_cwd(settings, body.cwd)
     if body.sandbox:
-        check_sandbox_cwd(cwd)
+        check_agy_sandbox_cwd(cwd)
     timeout = body.timeout_seconds or settings.max_timeout_seconds
     if timeout > settings.max_timeout_seconds:
         raise HTTPException(
@@ -1186,10 +1187,10 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
     finally:
         try:
             await muse.shutdown()
-            await agy.shutdown()
             await app.state.jobs.stop()
             if _pump_tasks:
                 await asyncio.gather(*_pump_tasks, return_exceptions=True)
+            await agy.shutdown()
         finally:
             await app.state.anchors.aclose()
 

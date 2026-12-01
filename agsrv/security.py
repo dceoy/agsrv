@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Header, HTTPException, Request, status
 
+from agsrv import agy
 from agsrv.sandbox import SandboxSetupError, service_home
 
 if TYPE_CHECKING:
@@ -161,6 +162,25 @@ def check_sandbox_cwd(cwd: Path, home: Path | None = None) -> None:
             status.HTTP_403_FORBIDDEN,
             "cwd overlaps the shared cache and is not allowed with sandbox",
         )
+
+
+def check_agy_sandbox_cwd(cwd: Path) -> None:
+    """Apply :func:`check_sandbox_cwd` against ``agy``'s real home directory.
+
+    Args:
+        cwd: Resolved working directory.
+
+    Raises:
+        HTTPException: 503 if the real home directory cannot be resolved; 403
+            if ``cwd`` overlaps its shared cache.
+    """
+    try:
+        home = agy.real_home()
+    except agy.AgyUnavailableError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
+        ) from exc
+    check_sandbox_cwd(cwd, home)
 
 
 def check_permission_mode(settings: Settings, requested: str | None) -> str:
