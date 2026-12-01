@@ -100,7 +100,7 @@ class JobManager:
         self.workspaces: set[Path] = set()
         self.workspace_condition = asyncio.Condition()
         self.running_slots = asyncio.Semaphore(
-            settings.max_concurrency
+            settings.claude_max_concurrency
             + settings.codex_max_concurrency
             + settings.muse_max_concurrency
             + settings.agy_max_concurrency

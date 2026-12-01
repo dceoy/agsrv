@@ -41,7 +41,7 @@ from agsrv.claude import (
     json_safe,
     message_to_dict,
 )
-from agsrv.config import DEFAULT_SANDBOX_ALLOWED_DOMAINS, Settings
+from agsrv.config import DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS, Settings
 from agsrv.main import _SlotLease, create_app  # pyright: ignore[reportPrivateUsage]
 from agsrv.sandbox import (
     SandboxSetupError,
@@ -173,7 +173,7 @@ def make_settings(tmp_path: Path, **kwargs: Any) -> Settings:  # ruff: ignore[an
         Settings.
     """
     base = Settings(
-        api_key="secret", workspace_root=tmp_path.resolve(), max_concurrency=2
+        api_key="secret", workspace_root=tmp_path.resolve(), claude_max_concurrency=2
     )
     return replace(base, **kwargs)
 
@@ -506,7 +506,7 @@ def test_runner_failures(tmp_path: Path) -> None:
 
 def test_concurrency_limit(tmp_path: Path) -> None:
     """Verify 429 when no capacity is available."""
-    client, _ = client_for(make_settings(tmp_path, max_concurrency=0))
+    client, _ = client_for(make_settings(tmp_path, claude_max_concurrency=0))
     assert (
         client.post(
             "/v1/query",
@@ -519,7 +519,7 @@ def test_concurrency_limit(tmp_path: Path) -> None:
 
 def test_semaphore_released(tmp_path: Path) -> None:
     """Verify slots are released after success and failure."""
-    client, _ = client_for(make_settings(tmp_path, max_concurrency=1))
+    client, _ = client_for(make_settings(tmp_path, claude_max_concurrency=1))
     for _ in range(2):
         assert (
             client.post(
@@ -530,7 +530,7 @@ def test_semaphore_released(tmp_path: Path) -> None:
             == 200
         )
     client, _ = client_for(
-        make_settings(tmp_path, max_concurrency=1), FakeRunner(fail_after=0)
+        make_settings(tmp_path, claude_max_concurrency=1), FakeRunner(fail_after=0)
     )
     for _ in range(2):
         assert (
@@ -577,7 +577,7 @@ class BlockingRunner:
 async def test_concurrency_in_flight(tmp_path: Path) -> None:
     """Verify a second request gets 429 while a run holds the only slot."""
     runner = BlockingRunner()
-    test_app = create_app(make_settings(tmp_path, max_concurrency=1), runner)
+    test_app = create_app(make_settings(tmp_path, claude_max_concurrency=1), runner)
     transport = httpx.ASGITransport(app=test_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         first = asyncio.create_task(
@@ -600,7 +600,7 @@ async def test_concurrency_in_flight(tmp_path: Path) -> None:
 
 def test_info(tmp_path: Path) -> None:
     """Verify the info endpoint."""
-    client, _ = client_for(make_settings(tmp_path, default_model="m1"))
+    client, _ = client_for(make_settings(tmp_path, claude_model="m1"))
     body = client.get("/v1/info", headers=AUTH).json()
     assert body == {
         "version": _package_version("agsrv"),
@@ -611,7 +611,7 @@ def test_info(tmp_path: Path) -> None:
         "default_allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep"],
         "max_concurrency": 2,
         "auth_required": True,
-        "sandbox_allowed_domains": list(DEFAULT_SANDBOX_ALLOWED_DOMAINS),
+        "sandbox_allowed_domains": list(DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS),
     }
 
 
@@ -622,12 +622,12 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGSRV_ALLOW_UNAUTHENTICATED",
         "AGSRV_ALLOW_UNSANDBOXED",
         "AGSRV_WORKSPACE_ROOT",
-        "AGSRV_DEFAULT_MODEL",
-        "AGSRV_PERMISSION_MODE",
-        "AGSRV_ALLOWED_TOOLS",
-        "AGSRV_MAX_CONCURRENCY",
+        "AGSRV_CLAUDE_MODEL",
+        "AGSRV_CLAUDE_PERMISSION_MODE",
+        "AGSRV_CLAUDE_ALLOWED_TOOLS",
+        "AGSRV_CLAUDE_MAX_CONCURRENCY",
         "AGSRV_MAX_TIMEOUT_SECONDS",
-        "AGSRV_SANDBOX_ALLOWED_DOMAINS",
+        "AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS",
         "AGSRV_CODEX_BIN",
         "AGSRV_CODEX_ENABLED",
         "AGSRV_CODEX_MAX_CONCURRENCY",
@@ -638,12 +638,22 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.allow_unauthenticated is False
     assert settings.allow_unsandboxed is True
     assert settings.workspace_root == Path.cwd().resolve()
-    assert settings.default_model is None
-    assert settings.permission_mode == "acceptEdits"
-    assert settings.allowed_tools == ("Read", "Write", "Edit", "Bash", "Glob", "Grep")
-    assert settings.max_concurrency == 4
+    assert settings.claude_model is None
+    assert settings.claude_permission_mode == "acceptEdits"
+    assert settings.claude_allowed_tools == (
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Glob",
+        "Grep",
+    )
+    assert settings.claude_max_concurrency == 4
     assert settings.max_timeout_seconds == pytest.approx(3600.0)
-    assert settings.sandbox_allowed_domains == DEFAULT_SANDBOX_ALLOWED_DOMAINS
+    assert (
+        settings.claude_sandbox_allowed_domains
+        == DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS
+    )
     assert settings.codex_bin is None
     assert settings.codex_enabled is True
     assert settings.codex_max_concurrency == 2
@@ -665,12 +675,14 @@ def test_settings_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setenv("AGSRV_ALLOW_UNAUTHENTICATED", "TRUE")
     monkeypatch.setenv("AGSRV_ALLOW_UNSANDBOXED", "false")
     monkeypatch.setenv("AGSRV_WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setenv("AGSRV_DEFAULT_MODEL", "mm")
-    monkeypatch.setenv("AGSRV_PERMISSION_MODE", "plan")
-    monkeypatch.setenv("AGSRV_ALLOWED_TOOLS", " Read , Bash,,")
-    monkeypatch.setenv("AGSRV_MAX_CONCURRENCY", "7")
+    monkeypatch.setenv("AGSRV_CLAUDE_MODEL", "mm")
+    monkeypatch.setenv("AGSRV_CLAUDE_PERMISSION_MODE", "plan")
+    monkeypatch.setenv("AGSRV_CLAUDE_ALLOWED_TOOLS", " Read , Bash,,")
+    monkeypatch.setenv("AGSRV_CLAUDE_MAX_CONCURRENCY", "7")
     monkeypatch.setenv("AGSRV_MAX_TIMEOUT_SECONDS", "12.5")
-    monkeypatch.setenv("AGSRV_SANDBOX_ALLOWED_DOMAINS", " GitHub.com , *.example.org,,")
+    monkeypatch.setenv(
+        "AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS", " GitHub.com , *.example.org,,"
+    )
     monkeypatch.setenv("AGSRV_CODEX_BIN", "/usr/bin/codex")
     monkeypatch.setenv("AGSRV_CODEX_ENABLED", "false")
     monkeypatch.setenv("AGSRV_CODEX_MAX_CONCURRENCY", "3")
@@ -679,12 +691,12 @@ def test_settings_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     assert settings.allow_unauthenticated is True
     assert settings.allow_unsandboxed is False
     assert settings.workspace_root == tmp_path.resolve()
-    assert settings.default_model == "mm"
-    assert settings.permission_mode == "plan"
-    assert settings.allowed_tools == ("Read", "Bash")
-    assert settings.max_concurrency == 7
+    assert settings.claude_model == "mm"
+    assert settings.claude_permission_mode == "plan"
+    assert settings.claude_allowed_tools == ("Read", "Bash")
+    assert settings.claude_max_concurrency == 7
     assert settings.max_timeout_seconds == pytest.approx(12.5)
-    assert settings.sandbox_allowed_domains == ("github.com", "*.example.org")
+    assert settings.claude_sandbox_allowed_domains == ("github.com", "*.example.org")
     assert settings.codex_bin == "/usr/bin/codex"
     assert settings.codex_enabled is False
     assert settings.codex_max_concurrency == 3
@@ -695,8 +707,8 @@ def test_settings_sandbox_domains_empty(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     """Verify an empty domain list means no egress."""
-    monkeypatch.setenv("AGSRV_SANDBOX_ALLOWED_DOMAINS", value)
-    assert Settings.from_env().sandbox_allowed_domains == ()
+    monkeypatch.setenv("AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS", value)
+    assert Settings.from_env().claude_sandbox_allowed_domains == ()
 
 
 def test_settings_sandbox_domains_normalization(
@@ -704,10 +716,10 @@ def test_settings_sandbox_domains_normalization(
 ) -> None:
     """Verify lowercasing, whitespace trimming, empty entries, and punycode."""
     monkeypatch.setenv(
-        "AGSRV_SANDBOX_ALLOWED_DOMAINS",
+        "AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS",
         " GitHub.com ,, *.Example.org,xn--bcher-kva.example,",
     )
-    assert Settings.from_env().sandbox_allowed_domains == (
+    assert Settings.from_env().claude_sandbox_allowed_domains == (
         "github.com",
         "*.example.org",
         "xn--bcher-kva.example",
@@ -715,8 +727,13 @@ def test_settings_sandbox_domains_normalization(
     label63 = "a" * 63
     host253 = ".".join(["a" * 63, "a" * 63, "a" * 63, "a" * 61])
     assert len(host253) == 253
-    monkeypatch.setenv("AGSRV_SANDBOX_ALLOWED_DOMAINS", f"{label63}.com,{host253}")
-    assert Settings.from_env().sandbox_allowed_domains == (f"{label63}.com", host253)
+    monkeypatch.setenv(
+        "AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS", f"{label63}.com,{host253}"
+    )
+    assert Settings.from_env().claude_sandbox_allowed_domains == (
+        f"{label63}.com",
+        host253,
+    )
 
 
 @pytest.mark.parametrize(
@@ -747,7 +764,7 @@ def test_settings_sandbox_domains_invalid(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     """Verify malformed domains fail at startup."""
-    monkeypatch.setenv("AGSRV_SANDBOX_ALLOWED_DOMAINS", value)
+    monkeypatch.setenv("AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS", value)
     with pytest.raises(ValueError, match="invalid domain"):
         Settings.from_env()
 
@@ -766,7 +783,7 @@ def test_settings_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_build_options(tmp_path: Path) -> None:
     """Verify defaults versus overrides."""
-    settings = make_settings(tmp_path, default_model="dm")
+    settings = make_settings(tmp_path, claude_model="dm")
     default_request = QueryRequest(agent="claude", sandbox=False, prompt="x")
     options = build_options(default_request, settings, tmp_path)
     assert options.model == "dm"
@@ -1008,7 +1025,7 @@ async def test_query_disconnect_cancels_and_releases(
     """A mid-run disconnect closes the runner and allows another query."""
     monkeypatch.setattr("agsrv.main.DISCONNECT_POLL_INTERVAL", 0.01)
     runner = CleanupRunner()
-    test_app = create_app(make_settings(tmp_path, max_concurrency=1), runner)
+    test_app = create_app(make_settings(tmp_path, claude_max_concurrency=1), runner)
     disconnected = False
 
     async def receive() -> dict[str, Any]:
@@ -1046,7 +1063,7 @@ async def test_query_disconnect_cancels_and_releases(
 async def test_query_asgi_disconnect_returns_499(tmp_path: Path) -> None:
     """A disconnect completes the whole ASGI stack after runner cleanup."""
     runner = CleanupRunner()
-    test_app = create_app(make_settings(tmp_path, max_concurrency=1), runner)
+    test_app = create_app(make_settings(tmp_path, claude_max_concurrency=1), runner)
     request_sent = False
     sent: list[MutableMapping[str, Any]] = []
 
@@ -1108,7 +1125,7 @@ async def test_query_external_cancel_propagates(
                     task.cancel()
 
     runner = CancelDuringCleanup()
-    test_app = create_app(make_settings(tmp_path, max_concurrency=1), runner)
+    test_app = create_app(make_settings(tmp_path, claude_max_concurrency=1), runner)
 
     async def receive() -> dict[str, Any]:
         if disconnect:
@@ -1141,7 +1158,7 @@ async def test_query_disconnect_coalesced_external_cancel(
     """An external cancel coalesced with the disconnect cancel still propagates."""
     monkeypatch.setattr("agsrv.main.DISCONNECT_POLL_INTERVAL", 0)
     runner = CleanupRunner()
-    test_app = create_app(make_settings(tmp_path, max_concurrency=1), runner)
+    test_app = create_app(make_settings(tmp_path, claude_max_concurrency=1), runner)
     gate = asyncio.Event()
 
     async def receive() -> dict[str, Any]:
@@ -1321,7 +1338,7 @@ def test_sandbox_rejects_egress_mode_inherited(
     sbx: SandboxEnv, path: str, mode: str
 ) -> None:
     """Verify egress-expanding server default modes are rejected."""
-    client, runner = sbx_client(sbx, permission_mode=mode)
+    client, runner = sbx_client(sbx, claude_permission_mode=mode)
     response = client.post(path, json=SANDBOX_BODY, headers=AUTH)
     assert response.status_code == 403
     if mode == "auto":
@@ -1331,7 +1348,7 @@ def test_sandbox_rejects_egress_mode_inherited(
 
 def test_sandbox_request_mode_overrides_default(sbx: SandboxEnv) -> None:
     """Verify a safe request mode wins over an egress-expanding default."""
-    client, runner = sbx_client(sbx, permission_mode="auto")
+    client, runner = sbx_client(sbx, claude_permission_mode="auto")
     body = {**SANDBOX_BODY, "permission_mode": "plan"}
     assert client.post("/v1/query", json=body, headers=AUTH).status_code == 200
     assert runner.stream_calls == 1
@@ -1339,7 +1356,7 @@ def test_sandbox_request_mode_overrides_default(sbx: SandboxEnv) -> None:
 
 def test_unsandboxed_egress_mode_allowed(sbx: SandboxEnv) -> None:
     """Verify the egress guard applies to sandboxed runs only."""
-    client, runner = sbx_client(sbx, permission_mode="auto")
+    client, runner = sbx_client(sbx, claude_permission_mode="auto")
     response = client.post(
         "/v1/query",
         json={"agent": "claude", "sandbox": False, "prompt": "x"},
@@ -1536,7 +1553,7 @@ def test_sandbox_setup_failure_is_controlled(
 ) -> None:
     """Verify a cache setup failure is a controlled 503 and the slot is freed."""
     (sbx.home / ".cache").write_text("not a directory")
-    client, runner = sbx_client(sbx, max_concurrency=1)
+    client, runner = sbx_client(sbx, claude_max_concurrency=1)
     for path in ("/v1/query", "/v1/query"):
         response = client.post(path, json=SANDBOX_BODY, headers=AUTH)
         assert response.status_code == 503
@@ -1632,7 +1649,9 @@ def test_build_options_failure_releases_slot(
         raise RuntimeError(msg)
 
     monkeypatch.setattr("agsrv.main.build_options", boom)
-    test_app = create_app(make_settings(sbx.workspace, max_concurrency=1), FakeRunner())
+    test_app = create_app(
+        make_settings(sbx.workspace, claude_max_concurrency=1), FakeRunner()
+    )
     client = TestClient(test_app, raise_server_exceptions=False)
     for _ in range(2):
         response = client.post(
@@ -1646,7 +1665,7 @@ def test_build_options_failure_releases_slot(
 def test_build_sandbox_settings(tmp_path: Path) -> None:
     """Verify the sandbox settings dict exactly."""
     home = tmp_path / "h"
-    settings = Settings(sandbox_allowed_domains=("github.com",))
+    settings = Settings(claude_sandbox_allowed_domains=("github.com",))
     result = build_sandbox_settings(settings, home)
     assert result == {
         "enabled": True,

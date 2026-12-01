@@ -180,7 +180,7 @@ def build_sandbox_settings(settings: Settings, home: Path) -> dict[str, Any]:
         "allowUnsandboxedCommands": False,
         "enableWeakerNestedSandbox": False,
         "network": {
-            "allowedDomains": list(settings.sandbox_allowed_domains),
+            "allowedDomains": list(settings.claude_sandbox_allowed_domains),
             "allowAllUnixSockets": False,
         },
         "filesystem": {

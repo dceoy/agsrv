@@ -230,7 +230,7 @@ def test_job_replay_and_low_space_leave_no_resources(
         assert client.post("/v1/jobs", headers=AUTH, json=CLAUDE).status_code == 503
         with sqlite3.connect(settings.jobs_db_path) as db:
             assert db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
-        assert app.state.semaphore._value == settings.max_concurrency
+        assert app.state.semaphore._value == settings.claude_max_concurrency
         assert app.state.codex_semaphore._value == settings.codex_max_concurrency
         assert not app.state.jobs.workspaces
         _clean(app, tmp_path)
@@ -273,7 +273,10 @@ async def test_query_rechecks_after_workspace_wait(
 ) -> None:
     """Queued queries create no directory and reject newly exhausted space."""
     settings = _settings(
-        tmp_path, tmp_min_free_bytes=1, workspace_min_free_bytes=1, max_concurrency=1
+        tmp_path,
+        tmp_min_free_bytes=1,
+        workspace_min_free_bytes=1,
+        claude_max_concurrency=1,
     )
     app = create_app(settings, FakeRunner())
     monkeypatch.setattr("agsrv.main._codex_available", AsyncMock(return_value=True))
@@ -444,7 +447,8 @@ def test_rejections_release_admission(
 def test_busy_claude_and_codex_release_admission(tmp_path: Path) -> None:
     """A 429 for either agent keeps nothing."""
     app = create_app(
-        _settings(tmp_path, max_concurrency=1, codex_max_concurrency=1), FakeRunner()
+        _settings(tmp_path, claude_max_concurrency=1, codex_max_concurrency=1),
+        FakeRunner(),
     )
 
     async def fill() -> None:

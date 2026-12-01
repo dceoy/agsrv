@@ -11,9 +11,9 @@ from pathlib import Path
 from agsrv import agy
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
-_DEFAULT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
+_DEFAULT_CLAUDE_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
 
-DEFAULT_SANDBOX_ALLOWED_DOMAINS: tuple[str, ...] = (
+DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS: tuple[str, ...] = (
     "github.com",
     "api.github.com",
     "codeload.github.com",
@@ -62,16 +62,16 @@ def _valid_domain(domain: str) -> bool:
     )
 
 
-def _env_sandbox_domains() -> tuple[str, ...]:
-    raw = os.environ.get("AGSRV_SANDBOX_ALLOWED_DOMAINS")
+def _env_claude_sandbox_domains() -> tuple[str, ...]:
+    raw = os.environ.get("AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS")
     if raw is None:
-        return DEFAULT_SANDBOX_ALLOWED_DOMAINS
+        return DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS
     entries = [d.strip() for d in raw.split(",") if d.strip()]
     for d in entries:
         # Validate as ASCII before lowercasing: casefolding can map Unicode
         # (e.g. the Kelvin sign) onto ASCII letters.
         if not d.isascii() or not _valid_domain(d.lower()):
-            msg = f"invalid domain in AGSRV_SANDBOX_ALLOWED_DOMAINS: {d!r}"
+            msg = f"invalid domain in AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS: {d!r}"
             raise ValueError(msg)
     return tuple(d.lower() for d in entries)
 
@@ -109,12 +109,13 @@ class Settings:
         allow_unauthenticated: Permit requests when no API key is configured.
         allow_unsandboxed: Permit Claude and Muse requests to disable their sandbox.
         workspace_root: Directory that all agent working directories must stay in.
-        default_model: Model used when a request does not specify one.
-        permission_mode: Default permission mode for agent runs.
-        allowed_tools: Default tool allow-list for agent runs.
-        max_concurrency: Maximum number of simultaneous agent runs.
+        claude_model: Claude model used when a request does not specify one.
+        claude_permission_mode: Default permission mode for Claude runs.
+        claude_allowed_tools: Default tool allow-list for Claude runs.
+        claude_max_concurrency: Maximum number of simultaneous Claude runs.
         max_timeout_seconds: Upper bound (and default) for run duration.
-        sandbox_allowed_domains: Network egress allow-list for sandboxed Bash.
+        claude_sandbox_allowed_domains: Egress allow-list for Claude's sandboxed
+            Bash.
         codex_bin: Optional path to the Codex executable.
         codex_enabled: Whether Codex execution is enabled.
         codex_max_concurrency: Maximum number of simultaneous Codex runs.
@@ -142,12 +143,14 @@ class Settings:
     allow_unauthenticated: bool = False
     allow_unsandboxed: bool = field(default=True, kw_only=True)
     workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
-    default_model: str | None = None
-    permission_mode: str = "acceptEdits"
-    allowed_tools: tuple[str, ...] = tuple(_DEFAULT_TOOLS.split(","))
-    max_concurrency: int = 4
+    claude_model: str | None = None
+    claude_permission_mode: str = "acceptEdits"
+    claude_allowed_tools: tuple[str, ...] = tuple(_DEFAULT_CLAUDE_TOOLS.split(","))
+    claude_max_concurrency: int = 4
     max_timeout_seconds: float = 3600.0
-    sandbox_allowed_domains: tuple[str, ...] = DEFAULT_SANDBOX_ALLOWED_DOMAINS
+    claude_sandbox_allowed_domains: tuple[str, ...] = (
+        DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS
+    )
     codex_bin: str | None = None
     codex_enabled: bool = True
     codex_max_concurrency: int = 2
@@ -201,7 +204,7 @@ class Settings:
         Returns:
             Parsed settings with defaults applied.
         """
-        tools = os.environ.get("AGSRV_ALLOWED_TOOLS", _DEFAULT_TOOLS)
+        tools = os.environ.get("AGSRV_CLAUDE_ALLOWED_TOOLS", _DEFAULT_CLAUDE_TOOLS)
         return cls(
             tmp_staging_dirs=_env_staging_dirs(),
             tmp_min_free_bytes=int(
@@ -216,14 +219,20 @@ class Settings:
             workspace_root=Path(
                 os.environ.get("AGSRV_WORKSPACE_ROOT", str(Path.cwd()))
             ).resolve(),
-            default_model=os.environ.get("AGSRV_DEFAULT_MODEL"),
-            permission_mode=os.environ.get("AGSRV_PERMISSION_MODE", "acceptEdits"),
-            allowed_tools=tuple(t.strip() for t in tools.split(",") if t.strip()),
-            max_concurrency=int(os.environ.get("AGSRV_MAX_CONCURRENCY", "4")),
+            claude_model=os.environ.get("AGSRV_CLAUDE_MODEL"),
+            claude_permission_mode=os.environ.get(
+                "AGSRV_CLAUDE_PERMISSION_MODE", "acceptEdits"
+            ),
+            claude_allowed_tools=tuple(
+                t.strip() for t in tools.split(",") if t.strip()
+            ),
+            claude_max_concurrency=int(
+                os.environ.get("AGSRV_CLAUDE_MAX_CONCURRENCY", "4")
+            ),
             max_timeout_seconds=float(
                 os.environ.get("AGSRV_MAX_TIMEOUT_SECONDS", "3600")
             ),
-            sandbox_allowed_domains=_env_sandbox_domains(),
+            claude_sandbox_allowed_domains=_env_claude_sandbox_domains(),
             codex_bin=os.environ.get("AGSRV_CODEX_BIN"),
             codex_enabled=_env_bool("AGSRV_CODEX_ENABLED", default=True),
             codex_max_concurrency=int(

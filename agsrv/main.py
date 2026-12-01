@@ -821,13 +821,13 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
         return InfoResponse(
             version=VERSION,
             stateless=True,
-            default_model=settings.default_model,
+            default_model=settings.claude_model,
             workspace_root=str(settings.workspace_root),
-            default_permission_mode=settings.permission_mode,
-            default_allowed_tools=list(settings.allowed_tools),
-            max_concurrency=settings.max_concurrency,
+            default_permission_mode=settings.claude_permission_mode,
+            default_allowed_tools=list(settings.claude_allowed_tools),
+            max_concurrency=settings.claude_max_concurrency,
             auth_required=bool(settings.api_key and settings.api_key.strip()),
-            sandbox_allowed_domains=list(settings.sandbox_allowed_domains),
+            sandbox_allowed_domains=list(settings.claude_sandbox_allowed_domains),
         )
 
     @app.get("/v1/agents", dependencies=[Auth])
@@ -836,7 +836,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
             "claude": {
                 "enabled": True,
                 "healthy": await _claude_available(app),
-                "default_model": settings.default_model,
+                "default_model": settings.claude_model,
                 "supports": {
                     "sandbox": True,
                     "network_access": False,
@@ -1259,7 +1259,7 @@ def create_app(
         )
     app.state.settings = settings
     app.state.runner = runner or SdkAgentRunner()
-    app.state.semaphore = asyncio.Semaphore(settings.max_concurrency)
+    app.state.semaphore = asyncio.Semaphore(settings.claude_max_concurrency)
     app.state.codex_semaphore = asyncio.Semaphore(settings.codex_max_concurrency)
     app.state.claude_probe_lock = asyncio.Lock()
     app.state.claude_probe_expires = 0.0

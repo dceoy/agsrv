@@ -70,7 +70,7 @@ workspace root's mount (see the deployment property below).
 starts, but execution endpoints return 503 unless
 `AGSRV_ALLOW_UNAUTHENTICATED=true`. `AGSRV_WORKSPACE_ROOT` confines every
 request `cwd` and must not contain the service user's home directory. Other settings can also abort startup when their values are
-invalid (for example `AGSRV_SANDBOX_ALLOWED_DOMAINS`).
+invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 
 | Variable                          | Default                          | Description                                              |
 | --------------------------------- | -------------------------------- | -------------------------------------------------------- |
@@ -92,17 +92,17 @@ invalid (for example `AGSRV_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_AGY_MAX_CONCURRENCY`      | `1`                              | Account-wide agy turns shared by queries and jobs        |
 | `AGSRV_TMP_MIN_FREE_BYTES`      | `536870912`                      | Minimum free bytes on /tmp; 0 disables the check |
 | `AGSRV_WORKSPACE_MIN_FREE_BYTES`| `1073741824`                     | Minimum free bytes on the workspace filesystem; 0 disables the check |
-| `AGSRV_DEFAULT_MODEL`            | unset (SDK default)              | Model used when a request omits `model`                  |
-| `AGSRV_PERMISSION_MODE`          | `acceptEdits`                    | Default permission mode                                  |
-| `AGSRV_ALLOWED_TOOLS`            | `Read,Write,Edit,Bash,Glob,Grep` | Default auto-approve list (not a restriction; see below) |
-| `AGSRV_MAX_CONCURRENCY`          | `4`                              | Simultaneous runs; excess requests get HTTP 429          |
+| `AGSRV_CLAUDE_MODEL`             | unset (SDK default)              | Claude: model used when a request omits `model`          |
+| `AGSRV_CLAUDE_PERMISSION_MODE`   | `acceptEdits`                    | Claude: default permission mode                          |
+| `AGSRV_CLAUDE_ALLOWED_TOOLS`     | `Read,Write,Edit,Bash,Glob,Grep` | Claude: default auto-approve list (not a restriction; see below) |
+| `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `4`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
 | `AGSRV_MAX_TIMEOUT_SECONDS`      | `3600`                           | Default and maximum run duration                         |
 | `AGSRV_JOBS_DB_PATH`             | `~/.local/state/agsrv/jobs.sqlite3` | Persistent SQLite database (single worker only) |
 | `AGSRV_JOBS_MAX_PENDING`         | `32`                             | Maximum queued and running jobs (429 when full) |
 | `AGSRV_JOBS_RETENTION_SECONDS`   | `86400`                          | Terminal record and idempotency-key retention (24 h) |
 | `AGSRV_JOBS_MAX_PAYLOAD_BYTES`   | `65536`                          | Maximum canonical request size |
 | `AGSRV_JOBS_MAX_RESULT_BYTES`    | `1048576`                        | Maximum persisted result size |
-| `AGSRV_SANDBOX_ALLOWED_DOMAINS`  | GitHub, PyPI, and npm hosts (see below) | Comma-separated egress allow-list for sandboxed Bash; set-but-empty means no egress |
+| `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS` | GitHub, PyPI, and npm hosts (see below) | Claude: comma-separated egress allow-list for sandboxed Bash; set-but-empty means no egress |
 
 Each turn uses a private `.agsrv-tmp-<random>` directory in its working
 directory. Claude receives it as `TMPDIR` in the SDK environment. For Codex, the
@@ -333,7 +333,7 @@ the precise health definitions.
 - **`allowed_tools` is an auto-approve list, not a restriction.** It names the
   tools a run may use without a permission decision; it does not remove other
   tools, and under the default `acceptEdits` mode file edits are approved
-  regardless. The server-side `AGSRV_ALLOWED_TOOLS` is only a default — any
+  regardless. The server-side `AGSRV_CLAUDE_ALLOWED_TOOLS` is only a default — any
   key holder can send a different list per request.
 - **The agent can read the server's secrets.** A Claude run inherits the service
   environment, including `ANTHROPIC_API_KEY`, the Claude login credentials,
@@ -353,7 +353,7 @@ the precise health definitions.
   unset in the Bash environment. The sandbox is fail-closed
   (`failIfUnavailable`): if it cannot start, the run fails rather than running
   unsandboxed. A sandboxed request is also rejected with 403 when its
-  effective permission mode (request value, else `AGSRV_PERMISSION_MODE`) is
+  effective permission mode (request value, else `AGSRV_CLAUDE_PERMISSION_MODE`) is
   `auto` or `bypassPermissions`, because those modes can approve hosts outside
   the allow-list; and when the resolved `cwd` is `~/.cache`, an ancestor of it
   (including the service home directory), or inside `~/.cache` outside
