@@ -173,7 +173,10 @@ def make_settings(tmp_path: Path, **kwargs: Any) -> Settings:  # ruff: ignore[an
         Settings.
     """
     base = Settings(
-        api_key="secret", workspace_root=tmp_path.resolve(), claude_max_concurrency=2
+        api_key="secret",
+        workspace_root=tmp_path.resolve(),
+        claude_max_concurrency=2,
+        allow_unsandboxed=True,
     )
     return replace(base, **kwargs)
 
@@ -506,7 +509,9 @@ def test_runner_failures(tmp_path: Path) -> None:
 
 def test_concurrency_limit(tmp_path: Path) -> None:
     """Verify 429 when no capacity is available."""
-    client, _ = client_for(make_settings(tmp_path, claude_max_concurrency=0))
+    test_app = create_app(make_settings(tmp_path), FakeRunner())
+    test_app.state.semaphore = asyncio.Semaphore(0)
+    client = TestClient(test_app, base_url="http://localhost")
     assert (
         client.post(
             "/v1/query",
@@ -631,12 +636,15 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGSRV_CODEX_BIN",
         "AGSRV_CODEX_ENABLED",
         "AGSRV_CODEX_MAX_CONCURRENCY",
+        "AGSRV_MUSE_MAX_CONCURRENCY",
+        "AGSRV_AGY_MAX_CONCURRENCY",
+        "AGSRV_JOBS_MAX_PAYLOAD_BYTES",
     ):
         monkeypatch.delenv(name, raising=False)
     settings = Settings.from_env()
     assert settings.api_key is None
     assert settings.allow_unauthenticated is False
-    assert settings.allow_unsandboxed is True
+    assert settings.allow_unsandboxed is False
     assert settings.workspace_root == Path.cwd().resolve()
     assert settings.claude_model is None
     assert settings.claude_permission_mode == "acceptEdits"
@@ -648,7 +656,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "Glob",
         "Grep",
     )
-    assert settings.claude_max_concurrency == 4
+    assert settings.claude_max_concurrency == 2
     assert settings.max_timeout_seconds == pytest.approx(3600.0)
     assert (
         settings.claude_sandbox_allowed_domains
@@ -657,6 +665,9 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.codex_bin is None
     assert settings.codex_enabled is True
     assert settings.codex_max_concurrency == 2
+    assert settings.muse_max_concurrency == 2
+    assert settings.agy_max_concurrency == 2
+    assert settings.jobs_max_payload_bytes == 262144
     assert Settings().workspace_root == Path.cwd().resolve()
 
 
@@ -666,14 +677,14 @@ def test_settings_positional_workspace_root(tmp_path: Path) -> None:
     assert settings.api_key == "token"
     assert settings.allow_unauthenticated is False
     assert settings.workspace_root == tmp_path
-    assert settings.allow_unsandboxed is True
+    assert settings.allow_unsandboxed is False
 
 
 def test_settings_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Verify explicit environment parsing."""
     monkeypatch.setenv("AGSRV_API_KEY", "k")
     monkeypatch.setenv("AGSRV_ALLOW_UNAUTHENTICATED", "TRUE")
-    monkeypatch.setenv("AGSRV_ALLOW_UNSANDBOXED", "false")
+    monkeypatch.setenv("AGSRV_ALLOW_UNSANDBOXED", "true")
     monkeypatch.setenv("AGSRV_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("AGSRV_CLAUDE_MODEL", "mm")
     monkeypatch.setenv("AGSRV_CLAUDE_PERMISSION_MODE", "plan")
@@ -686,10 +697,11 @@ def test_settings_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setenv("AGSRV_CODEX_BIN", "/usr/bin/codex")
     monkeypatch.setenv("AGSRV_CODEX_ENABLED", "false")
     monkeypatch.setenv("AGSRV_CODEX_MAX_CONCURRENCY", "3")
+    monkeypatch.setenv("AGSRV_JOBS_MAX_PAYLOAD_BYTES", "131072")
     settings = Settings.from_env()
     assert settings.api_key == "k"
     assert settings.allow_unauthenticated is True
-    assert settings.allow_unsandboxed is False
+    assert settings.allow_unsandboxed is True
     assert settings.workspace_root == tmp_path.resolve()
     assert settings.claude_model == "mm"
     assert settings.claude_permission_mode == "plan"
@@ -700,6 +712,56 @@ def test_settings_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     assert settings.codex_bin == "/usr/bin/codex"
     assert settings.codex_enabled is False
     assert settings.codex_max_concurrency == 3
+    assert settings.jobs_max_payload_bytes == 131072
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        (
+            "claude_max_concurrency",
+            0,
+            "AGSRV_CLAUDE_MAX_CONCURRENCY must be at least 1",
+        ),
+        ("codex_max_concurrency", -1, "AGSRV_CODEX_MAX_CONCURRENCY must be at least 1"),
+        ("muse_max_concurrency", 0, "AGSRV_MUSE_MAX_CONCURRENCY must be at least 1"),
+        ("agy_max_concurrency", 0, "AGSRV_AGY_MAX_CONCURRENCY must be at least 1"),
+        ("jobs_max_pending", 0, "AGSRV_JOBS_MAX_PENDING must be at least 1"),
+        (
+            "jobs_max_payload_bytes",
+            0,
+            "AGSRV_JOBS_MAX_PAYLOAD_BYTES must be at least 1",
+        ),
+        (
+            "jobs_max_result_bytes",
+            0,
+            "AGSRV_JOBS_MAX_RESULT_BYTES must be at least 1",
+        ),
+        ("max_timeout_seconds", 0.0, "AGSRV_MAX_TIMEOUT_SECONDS must be positive"),
+        ("max_timeout_seconds", -1.0, "AGSRV_MAX_TIMEOUT_SECONDS must be positive"),
+        (
+            "max_timeout_seconds",
+            float("inf"),
+            "AGSRV_MAX_TIMEOUT_SECONDS must be positive",
+        ),
+        (
+            "max_timeout_seconds",
+            float("nan"),
+            "AGSRV_MAX_TIMEOUT_SECONDS must be positive",
+        ),
+        (
+            "jobs_retention_seconds",
+            -1,
+            "AGSRV_JOBS_RETENTION_SECONDS must be nonnegative",
+        ),
+    ],
+)
+def test_settings_invalid_numeric_bounds(
+    tmp_path: Path, field: str, value: float, match: str
+) -> None:
+    """Reject out-of-range numeric settings at startup."""
+    with pytest.raises(ValueError, match=match):
+        Settings(workspace_root=tmp_path, **{field: value})  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("value", ["", " , ", " ,, "])
@@ -1245,10 +1307,15 @@ SANDBOX_BODY = {"agent": "claude", "prompt": "x", "sandbox": True}
 
 def test_check_sandbox_request() -> None:
     """Verify the sandbox request guard."""
-    check_sandbox_request(Settings(), requested=False)
+    with pytest.raises(HTTPException) as exc:
+        check_sandbox_request(Settings(), requested=False)
+    assert exc.value.status_code == 403
+    check_sandbox_request(Settings(allow_unsandboxed=True), requested=False)
     check_sandbox_request(Settings(), requested=True)
     check_sandbox_request(Settings(), requested=True, permission_mode="plan")
-    check_sandbox_request(Settings(), requested=False, permission_mode="auto")
+    check_sandbox_request(
+        Settings(allow_unsandboxed=True), requested=False, permission_mode="auto"
+    )
     with pytest.raises(HTTPException) as exc:
         check_sandbox_request(Settings(), requested=True, permission_mode="auto")
     assert exc.value.status_code == 403

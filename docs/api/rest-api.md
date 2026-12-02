@@ -38,7 +38,7 @@ No authentication.
   "workspace_root": "/srv/workspaces",
   "default_permission_mode": "acceptEdits",
   "default_allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep"],
-  "max_concurrency": 4,
+  "max_concurrency": 2,
   "auth_required": true,
   "sandbox_allowed_domains": ["github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
 }
@@ -241,7 +241,7 @@ no credentials, launcher arguments or environment overrides are accepted
 (unknown fields are rejected with 422). `model` must be one of the models the
 session offers (otherwise 400 before any prompt); `AGSRV_AGY_MODEL` supplies a
 default. `sandbox` (default `true`) adds `--sandbox`; `false` is rejected with
-403 when `AGSRV_ALLOW_UNSANDBOXED=false`. All permission requests are denied.
+403 unless `AGSRV_ALLOW_UNSANDBOXED=true`. All permission requests are denied.
 
 The response uses the non-Claude envelope:
 
@@ -268,8 +268,8 @@ JSON-RPC error answering the prompt, is a terminal failure: 200 with
 after `session/cancel`; an incompatible handshake or a missing login is 503.
 Durable jobs persist the same envelope; their error codes add
 `agent_protocol_error`, `agent_unavailable` and `model_unsupported`. The
-backend is disabled by default (`AGSRV_AGY_ENABLED=false`) and limited to one
-active turn across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=1`). There is
+backend is disabled by default (`AGSRV_AGY_ENABLED=false`) and defaults to two
+active turns across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=2`). There is
 no agy rate-limits route.
 
 ## `GET /v1/agents`
@@ -280,7 +280,7 @@ and `supports` flags for `sandbox`, `network_access`, `rate_limits`, and
 per-request `sandbox` field (sandboxed by default, opt-out with `false`); it
 does not mean every turn is sandboxed. The `agy` entry also reports
 `version`, the last observed `agentInfo.version`; its health is a cached
-(~30 s) prompt-free `initialize` on a fresh child, and while its single slot is
+(~30 s) prompt-free `initialize` on a fresh child, and while its slots are
 busy the last cached value is served. Claude and Codex health probes are cached for approximately 30 seconds. Muse initialization follows the same cached (~30s) probe pattern, checking ephemeral durability and sandbox availability. Claude uses the local `/usage` command, without consuming tokens or allowance.
 
 Claude is `healthy` when the CLI is spawnable, the ephemeral `/usage` run does not
@@ -356,7 +356,7 @@ The job database is SQLite WAL; it must be on durable storage accessible to a
 prevents concurrent workers or overlapping instances from taking ownership. The default path is
 `~/.local/state/agsrv/jobs.sqlite3` (overridden by `AGSRV_JOBS_DB_PATH`).
 Nonterminal jobs are limited by `AGSRV_JOBS_MAX_PENDING=32`, canonical
-requests by `AGSRV_JOBS_MAX_PAYLOAD_BYTES=65536`, stored results by
+requests by `AGSRV_JOBS_MAX_PAYLOAD_BYTES=262144`, stored results by
 `AGSRV_JOBS_MAX_RESULT_BYTES=1048576`; saturation gives 429 and
 `Retry-After: 5`. Terminal jobs and idempotency keys are retained for
 `AGSRV_JOBS_RETENTION_SECONDS=86400` (24 hours). Garbage collection is
