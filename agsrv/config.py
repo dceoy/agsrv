@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from contextlib import suppress
@@ -11,7 +12,22 @@ from pathlib import Path
 from agsrv import agy
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_DEFAULT_ALLOW_UNAUTHENTICATED = False
+_DEFAULT_ALLOW_UNSANDBOXED = False
+_DEFAULT_CLAUDE_PERMISSION_MODE = "acceptEdits"
 _DEFAULT_CLAUDE_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
+_DEFAULT_MAX_CONCURRENCY = 2
+_DEFAULT_MAX_TIMEOUT_SECONDS = 3600.0
+_DEFAULT_CODEX_ENABLED = True
+_DEFAULT_MUSE_ENABLED = False
+_DEFAULT_AGY_BIN = "agy"
+_DEFAULT_AGY_ENABLED = False
+_DEFAULT_JOBS_MAX_PENDING = 32
+_DEFAULT_JOBS_RETENTION_SECONDS = 86400
+_DEFAULT_JOBS_MAX_PAYLOAD_BYTES = 262144
+_DEFAULT_JOBS_MAX_RESULT_BYTES = 1048576
+_DEFAULT_TMP_MIN_FREE_BYTES = 536870912
+_DEFAULT_WORKSPACE_MIN_FREE_BYTES = 1073741824
 
 DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS: tuple[str, ...] = (
     "github.com",
@@ -35,6 +51,20 @@ def _env_bool(name: str, *, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in _TRUE_VALUES
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return int(raw)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return float(raw)
 
 
 def _env_api_key() -> str | None:
@@ -107,7 +137,8 @@ class Settings:
         workspace_min_free_bytes: Minimum free bytes on the workspace (0 disables).
         api_key: Bearer token required from clients, if any.
         allow_unauthenticated: Permit requests when no API key is configured.
-        allow_unsandboxed: Permit Claude and Muse requests to disable their sandbox.
+        allow_unsandboxed: Permit Claude, Muse and agy requests to disable their
+            sandbox.
         workspace_root: Directory that all agent working directories must stay in.
         claude_model: Claude model used when a request does not specify one.
         claude_permission_mode: Default permission mode for Claude runs.
@@ -125,8 +156,8 @@ class Settings:
         muse_model: Default model for Muse runs.
         agy_bin: Antigravity executable run as ``agy acp``.
         agy_enabled: Whether agy execution is enabled (opt-in).
-        agy_max_concurrency: Account-wide limit on simultaneous agy turns,
-            shared by queries and jobs.
+        agy_max_concurrency: Maximum number of simultaneous agy turns, shared by
+            queries and jobs.
         agy_model: Default model for agy runs.
         jobs_db_path: Durable SQLite WAL database (single worker).
         jobs_max_pending: Maximum queued and running jobs.
@@ -140,46 +171,46 @@ class Settings:
     """
 
     api_key: str | None = None
-    allow_unauthenticated: bool = False
-    allow_unsandboxed: bool = field(default=True, kw_only=True)
+    allow_unauthenticated: bool = _DEFAULT_ALLOW_UNAUTHENTICATED
+    allow_unsandboxed: bool = field(default=_DEFAULT_ALLOW_UNSANDBOXED, kw_only=True)
     workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
     claude_model: str | None = None
-    claude_permission_mode: str = "acceptEdits"
+    claude_permission_mode: str = _DEFAULT_CLAUDE_PERMISSION_MODE
     claude_allowed_tools: tuple[str, ...] = tuple(_DEFAULT_CLAUDE_TOOLS.split(","))
-    claude_max_concurrency: int = 4
-    max_timeout_seconds: float = 3600.0
+    claude_max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
+    max_timeout_seconds: float = _DEFAULT_MAX_TIMEOUT_SECONDS
     claude_sandbox_allowed_domains: tuple[str, ...] = (
         DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS
     )
     codex_bin: str | None = None
-    codex_enabled: bool = True
-    codex_max_concurrency: int = 2
+    codex_enabled: bool = _DEFAULT_CODEX_ENABLED
+    codex_max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
     muse_bin: str | None = None
-    muse_enabled: bool = False
-    muse_max_concurrency: int = 2
+    muse_enabled: bool = _DEFAULT_MUSE_ENABLED
+    muse_max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
     muse_model: str | None = None
-    agy_bin: str = "agy"
-    agy_enabled: bool = False
-    agy_max_concurrency: int = 1
+    agy_bin: str = _DEFAULT_AGY_BIN
+    agy_enabled: bool = _DEFAULT_AGY_ENABLED
+    agy_max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
     agy_model: str | None = None
     jobs_db_path: Path = field(
         default_factory=lambda: Path.home() / ".local/state/agsrv/jobs.sqlite3"
     )
-    jobs_max_pending: int = 32
-    jobs_retention_seconds: int = 86400
-    jobs_max_payload_bytes: int = 65536
-    jobs_max_result_bytes: int = 1048576
+    jobs_max_pending: int = _DEFAULT_JOBS_MAX_PENDING
+    jobs_retention_seconds: int = _DEFAULT_JOBS_RETENTION_SECONDS
+    jobs_max_payload_bytes: int = _DEFAULT_JOBS_MAX_PAYLOAD_BYTES
+    jobs_max_result_bytes: int = _DEFAULT_JOBS_MAX_RESULT_BYTES
 
-    tmp_min_free_bytes: int = 536870912
-    workspace_min_free_bytes: int = 1073741824
+    tmp_min_free_bytes: int = _DEFAULT_TMP_MIN_FREE_BYTES
+    workspace_min_free_bytes: int = _DEFAULT_WORKSPACE_MIN_FREE_BYTES
     tmp_staging_dirs: tuple[tuple[Path, Path], ...] = ()
 
     def __post_init__(self) -> None:
-        """Validate the workspace root, disk thresholds and staging locations.
+        """Validate the workspace root, numeric bounds and staging locations.
 
         Raises:
-            ValueError: If the root contains the service home, a threshold is
-                negative, or a staging path is relative.
+            ValueError: If the root contains the service home, a numeric limit
+                or threshold is out of bounds, or a staging path is relative.
         """
         root = self.workspace_root.resolve()
         homes = [Path.home().resolve()]
@@ -192,7 +223,26 @@ class Settings:
             if not (mount.is_absolute() and stage.is_absolute()):
                 msg = "AGSRV_TMP_STAGING_DIRS paths must be absolute"
                 raise ValueError(msg)
-        for name in ("tmp_min_free_bytes", "workspace_min_free_bytes"):
+        for name in (
+            "claude_max_concurrency",
+            "codex_max_concurrency",
+            "muse_max_concurrency",
+            "agy_max_concurrency",
+            "jobs_max_pending",
+            "jobs_max_payload_bytes",
+            "jobs_max_result_bytes",
+        ):
+            if getattr(self, name) < 1:
+                msg = f"AGSRV_{name.upper()} must be at least 1"
+                raise ValueError(msg)
+        if not math.isfinite(self.max_timeout_seconds) or self.max_timeout_seconds <= 0:
+            msg = "AGSRV_MAX_TIMEOUT_SECONDS must be positive"
+            raise ValueError(msg)
+        for name in (
+            "jobs_retention_seconds",
+            "tmp_min_free_bytes",
+            "workspace_min_free_bytes",
+        ):
             if getattr(self, name) < 0:
                 msg = f"AGSRV_{name.upper()} must be nonnegative"
                 raise ValueError(msg)
@@ -207,44 +257,54 @@ class Settings:
         tools = os.environ.get("AGSRV_CLAUDE_ALLOWED_TOOLS", _DEFAULT_CLAUDE_TOOLS)
         return cls(
             tmp_staging_dirs=_env_staging_dirs(),
-            tmp_min_free_bytes=int(
-                os.environ.get("AGSRV_TMP_MIN_FREE_BYTES", "536870912")
+            tmp_min_free_bytes=_env_int(
+                "AGSRV_TMP_MIN_FREE_BYTES", _DEFAULT_TMP_MIN_FREE_BYTES
             ),
-            workspace_min_free_bytes=int(
-                os.environ.get("AGSRV_WORKSPACE_MIN_FREE_BYTES", "1073741824")
+            workspace_min_free_bytes=_env_int(
+                "AGSRV_WORKSPACE_MIN_FREE_BYTES", _DEFAULT_WORKSPACE_MIN_FREE_BYTES
             ),
             api_key=_env_api_key(),
-            allow_unauthenticated=_env_bool("AGSRV_ALLOW_UNAUTHENTICATED"),
-            allow_unsandboxed=_env_bool("AGSRV_ALLOW_UNSANDBOXED", default=True),
+            allow_unauthenticated=_env_bool(
+                "AGSRV_ALLOW_UNAUTHENTICATED", default=_DEFAULT_ALLOW_UNAUTHENTICATED
+            ),
+            allow_unsandboxed=_env_bool(
+                "AGSRV_ALLOW_UNSANDBOXED", default=_DEFAULT_ALLOW_UNSANDBOXED
+            ),
             workspace_root=Path(
                 os.environ.get("AGSRV_WORKSPACE_ROOT", str(Path.cwd()))
             ).resolve(),
             claude_model=os.environ.get("AGSRV_CLAUDE_MODEL"),
             claude_permission_mode=os.environ.get(
-                "AGSRV_CLAUDE_PERMISSION_MODE", "acceptEdits"
+                "AGSRV_CLAUDE_PERMISSION_MODE", _DEFAULT_CLAUDE_PERMISSION_MODE
             ),
             claude_allowed_tools=tuple(
                 t.strip() for t in tools.split(",") if t.strip()
             ),
-            claude_max_concurrency=int(
-                os.environ.get("AGSRV_CLAUDE_MAX_CONCURRENCY", "4")
+            claude_max_concurrency=_env_int(
+                "AGSRV_CLAUDE_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY
             ),
-            max_timeout_seconds=float(
-                os.environ.get("AGSRV_MAX_TIMEOUT_SECONDS", "3600")
+            max_timeout_seconds=_env_float(
+                "AGSRV_MAX_TIMEOUT_SECONDS", _DEFAULT_MAX_TIMEOUT_SECONDS
             ),
             claude_sandbox_allowed_domains=_env_claude_sandbox_domains(),
             codex_bin=os.environ.get("AGSRV_CODEX_BIN"),
-            codex_enabled=_env_bool("AGSRV_CODEX_ENABLED", default=True),
-            codex_max_concurrency=int(
-                os.environ.get("AGSRV_CODEX_MAX_CONCURRENCY", "2")
+            codex_enabled=_env_bool(
+                "AGSRV_CODEX_ENABLED", default=_DEFAULT_CODEX_ENABLED
+            ),
+            codex_max_concurrency=_env_int(
+                "AGSRV_CODEX_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY
             ),
             muse_bin=os.environ.get("AGSRV_MUSE_BIN"),
-            muse_enabled=_env_bool("AGSRV_MUSE_ENABLED", default=False),
-            muse_max_concurrency=int(os.environ.get("AGSRV_MUSE_MAX_CONCURRENCY", "2")),
+            muse_enabled=_env_bool("AGSRV_MUSE_ENABLED", default=_DEFAULT_MUSE_ENABLED),
+            muse_max_concurrency=_env_int(
+                "AGSRV_MUSE_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY
+            ),
             muse_model=os.environ.get("AGSRV_MUSE_MODEL"),
-            agy_bin=os.environ.get("AGSRV_AGY_BIN", "agy"),
-            agy_enabled=_env_bool("AGSRV_AGY_ENABLED", default=False),
-            agy_max_concurrency=int(os.environ.get("AGSRV_AGY_MAX_CONCURRENCY", "1")),
+            agy_bin=os.environ.get("AGSRV_AGY_BIN", _DEFAULT_AGY_BIN),
+            agy_enabled=_env_bool("AGSRV_AGY_ENABLED", default=_DEFAULT_AGY_ENABLED),
+            agy_max_concurrency=_env_int(
+                "AGSRV_AGY_MAX_CONCURRENCY", _DEFAULT_MAX_CONCURRENCY
+            ),
             agy_model=os.environ.get("AGSRV_AGY_MODEL"),
             jobs_db_path=Path(
                 os.environ.get(
@@ -254,14 +314,16 @@ class Settings:
             )
             .expanduser()
             .resolve(),
-            jobs_max_pending=int(os.environ.get("AGSRV_JOBS_MAX_PENDING", "32")),
-            jobs_retention_seconds=int(
-                os.environ.get("AGSRV_JOBS_RETENTION_SECONDS", "86400")
+            jobs_max_pending=_env_int(
+                "AGSRV_JOBS_MAX_PENDING", _DEFAULT_JOBS_MAX_PENDING
             ),
-            jobs_max_payload_bytes=int(
-                os.environ.get("AGSRV_JOBS_MAX_PAYLOAD_BYTES", "65536")
+            jobs_retention_seconds=_env_int(
+                "AGSRV_JOBS_RETENTION_SECONDS", _DEFAULT_JOBS_RETENTION_SECONDS
             ),
-            jobs_max_result_bytes=int(
-                os.environ.get("AGSRV_JOBS_MAX_RESULT_BYTES", "1048576")
+            jobs_max_payload_bytes=_env_int(
+                "AGSRV_JOBS_MAX_PAYLOAD_BYTES", _DEFAULT_JOBS_MAX_PAYLOAD_BYTES
+            ),
+            jobs_max_result_bytes=_env_int(
+                "AGSRV_JOBS_MAX_RESULT_BYTES", _DEFAULT_JOBS_MAX_RESULT_BYTES
             ),
         )

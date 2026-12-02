@@ -99,7 +99,7 @@ EGRESS_EXPANDING_MODES = frozenset({"auto", "bypassPermissions"})
 
 
 def check_sandbox_opt_out(settings: Settings, *, sandbox: bool) -> None:
-    """Enforce the operator's sandbox policy for Claude and Muse.
+    """Enforce the operator's sandbox policy for Claude, Muse and agy.
 
     Raises:
         HTTPException: 403 if the request disables a required sandbox.

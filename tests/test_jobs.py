@@ -34,7 +34,12 @@ BODY = {"agent": "claude", "prompt": "inspect", "sandbox": False}
 
 def _settings(root: Path, **overrides: Any) -> Settings:  # ruff: ignore[any-type]
     return replace(
-        Settings(api_key="secret", workspace_root=root, jobs_db_path=root / "jobs.db"),
+        Settings(
+            api_key="secret",
+            workspace_root=root,
+            jobs_db_path=root / "jobs.db",
+            allow_unsandboxed=True,
+        ),
         **overrides,
     )
 

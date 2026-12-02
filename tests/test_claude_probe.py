@@ -220,7 +220,7 @@ async def test_probe_never_uses_sandbox(
 def test_endpoints_and_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Availability controls health, queries, and jobs."""
     settings = replace(
-        Settings(workspace_root=tmp_path),
+        Settings(workspace_root=tmp_path, allow_unsandboxed=True),
         api_key="secret",
         jobs_db_path=tmp_path / "jobs.db",
     )
@@ -250,7 +250,7 @@ def test_uncached_query_probes_then_503(
 ) -> None:
     """With no cached value a query runs the probe and reports 503."""
     settings = replace(
-        Settings(workspace_root=tmp_path),
+        Settings(workspace_root=tmp_path, allow_unsandboxed=True),
         api_key="secret",
         jobs_db_path=tmp_path / "jobs.db",
     )
@@ -376,7 +376,9 @@ def test_cached_unhealthy_query_returns_503_before_slot(
 ) -> None:
     """Fresh unhealthy cache gives 503 even when the slot is busy (no 429)."""
     settings = replace(
-        Settings(workspace_root=tmp_path, claude_max_concurrency=1),
+        Settings(
+            workspace_root=tmp_path, claude_max_concurrency=1, allow_unsandboxed=True
+        ),
         api_key="secret",
         jobs_db_path=tmp_path / "jobs.db",
     )

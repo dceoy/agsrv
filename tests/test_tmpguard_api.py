@@ -43,6 +43,7 @@ def _clean(app: Any, root: Path) -> None:  # ruff: ignore[any-type]
 
 
 def _settings(tmp_path: Path, **kwargs: Any) -> Settings:  # ruff: ignore[any-type]
+    kwargs.setdefault("allow_unsandboxed", True)
     return Settings(
         api_key="secret",
         workspace_root=tmp_path,

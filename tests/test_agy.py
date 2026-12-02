@@ -834,27 +834,28 @@ def _app(tmp_path: Path, **overrides: Any) -> Any:  # ruff: ignore[any-type]
         "api_key": "key",
         "workspace_root": tmp_path,
         "agy_enabled": True,
+        "allow_unsandboxed": True,
     }
     options.update(overrides)
     return create_app(Settings(**options))
 
 
 def test_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The agy backend is disabled by default with a single slot."""
+    """The agy backend is disabled by default with two slots."""
     settings = Settings()
     assert settings.agy_enabled is False
-    assert settings.agy_max_concurrency == 1
+    assert settings.agy_max_concurrency == 2
     assert settings.agy_bin == "agy"
     assert settings.agy_model is None
     monkeypatch.setenv("AGSRV_AGY_ENABLED", "true")
     monkeypatch.setenv("AGSRV_AGY_BIN", "/opt/agy")
     monkeypatch.setenv("AGSRV_AGY_MODEL", "gemini-4-hydrogen-low")
-    monkeypatch.setenv("AGSRV_AGY_MAX_CONCURRENCY", "2")
+    monkeypatch.setenv("AGSRV_AGY_MAX_CONCURRENCY", "3")
     env = Settings.from_env()
     assert env.agy_enabled is True
     assert env.agy_bin == "/opt/agy"
     assert env.agy_model == "gemini-4-hydrogen-low"
-    assert env.agy_max_concurrency == 2
+    assert env.agy_max_concurrency == 3
 
 
 def test_query_success_and_discovery(
@@ -1052,7 +1053,7 @@ async def test_query_capacity_shared_with_jobs(
         return RESULT
 
     monkeypatch.setattr(agy, "run_agy", held)
-    app = _app(tmp_path)
+    app = _app(tmp_path, agy_max_concurrency=1)
     manager = app.state.jobs
     manager.start()
     job = manager.submit(AgyQueryRequest(agent="agy", prompt="hi"), "Bearer key", None)

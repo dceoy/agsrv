@@ -76,7 +76,7 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | --------------------------------- | -------------------------------- | -------------------------------------------------------- |
 | `AGSRV_API_KEY`                  | unset                            | Bearer token clients must send                           |
 | `AGSRV_ALLOW_UNAUTHENTICATED`    | `false`                          | Allow requests with no key configured (local dev only)   |
-| `AGSRV_ALLOW_UNSANDBOXED`        | `true`                           | Allow Claude and Muse requests to set `sandbox: false`   |
+| `AGSRV_ALLOW_UNSANDBOXED`        | `false`                          | Allow Claude, Muse and agy requests to set `sandbox: false` |
 | `AGSRV_WORKSPACE_ROOT`           | current directory                | All request `cwd` values must resolve inside this path   |
 | `AGSRV_TMP_STAGING_DIRS`         | **required** (unset: server refuses to start) | `mount_root=staging_dir` pairs, comma-separated; see below |
 | `AGSRV_CODEX_BIN`                | unset (SDK bundled binary)       | Optional Codex executable path                           |
@@ -89,18 +89,18 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_AGY_ENABLED`              | `false`                          | Enable the agy ACP backend (opt-in, requires `agy` login) |
 | `AGSRV_AGY_BIN`                  | `agy`                            | `agy` executable run as `agy acp`                        |
 | `AGSRV_AGY_MODEL`                | unset                            | Default model; validated against the session's offered models |
-| `AGSRV_AGY_MAX_CONCURRENCY`      | `1`                              | Account-wide agy turns shared by queries and jobs        |
+| `AGSRV_AGY_MAX_CONCURRENCY`      | `2`                              | Simultaneous agy turns shared by queries and jobs        |
 | `AGSRV_TMP_MIN_FREE_BYTES`      | `536870912`                      | Minimum free bytes on /tmp; 0 disables the check |
 | `AGSRV_WORKSPACE_MIN_FREE_BYTES`| `1073741824`                     | Minimum free bytes on the workspace filesystem; 0 disables the check |
 | `AGSRV_CLAUDE_MODEL`             | unset (SDK default)              | Claude: model used when a request omits `model`          |
 | `AGSRV_CLAUDE_PERMISSION_MODE`   | `acceptEdits`                    | Claude: default permission mode                          |
 | `AGSRV_CLAUDE_ALLOWED_TOOLS`     | `Read,Write,Edit,Bash,Glob,Grep` | Claude: default auto-approve list (not a restriction; see below) |
-| `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `4`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
+| `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `2`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
 | `AGSRV_MAX_TIMEOUT_SECONDS`      | `3600`                           | Default and maximum run duration                         |
 | `AGSRV_JOBS_DB_PATH`             | `~/.local/state/agsrv/jobs.sqlite3` | Persistent SQLite database (single worker only) |
 | `AGSRV_JOBS_MAX_PENDING`         | `32`                             | Maximum queued and running jobs (429 when full) |
 | `AGSRV_JOBS_RETENTION_SECONDS`   | `86400`                          | Terminal record and idempotency-key retention (24 h) |
-| `AGSRV_JOBS_MAX_PAYLOAD_BYTES`   | `65536`                          | Maximum canonical request size |
+| `AGSRV_JOBS_MAX_PAYLOAD_BYTES`   | `262144`                         | Maximum canonical request size |
 | `AGSRV_JOBS_MAX_RESULT_BYTES`    | `1048576`                        | Maximum persisted result size |
 | `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS` | GitHub, PyPI, and npm hosts (see below) | Claude: comma-separated egress allow-list for sandboxed Bash; set-but-empty means no egress |
 
@@ -342,8 +342,9 @@ the precise health definitions.
   default-on sandbox only narrows the Bash path (see below). Muse hosts inherit
   the service environment except for `AGSRV_API_KEY`, `ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, and `CLAUDE_CODE_MESSAGING_TOKEN`.
-- **Sandbox opt-outs are optional.** Set `AGSRV_ALLOW_UNSANDBOXED=false` to
-  reject Claude and Muse requests with `sandbox: false` (403), including jobs.
+- **Sandbox opt-outs are disabled by default.** Claude, Muse and agy requests
+  with `sandbox: false` (including jobs) are rejected with 403 unless
+  `AGSRV_ALLOW_UNSANDBOXED=true` is set explicitly.
 - **Default-on Bash sandbox.** Claude requests default to `sandbox: true` and
   run Bash and its child processes inside the CLI sandbox. Set `sandbox: false`
   only for a deliberate control operation that needs access to the host:

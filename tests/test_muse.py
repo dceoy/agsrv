@@ -1196,6 +1196,7 @@ def test_query_and_job_plumb_sandbox(
             api_key="key",
             workspace_root=tmp_path,
             muse_enabled=True,
+            allow_unsandboxed=True,
             jobs_db_path=tmp_path / "jobs.sqlite3",
         )
     )
