@@ -273,8 +273,9 @@ If the output cannot be parsed, it returns `available=false`.
 
 Muse runs (disabled unless `AGSRV_MUSE_ENABLED=true` and the service user is
 logged in to `muse`) use `muse serve --no-session-log --contributor-mode off`
-and deny-all approvals. The host sandbox is on by default; a request may opt
-out per turn with an explicit `"sandbox": false` (adds `--disable-sandbox`).
+and deny-all approvals. The host sandbox is on by default; when
+`AGSRV_ALLOW_UNSANDBOXED=true`, a request may opt out per turn with an explicit
+`"sandbox": false` (adds `--disable-sandbox`); otherwise it is rejected with 403.
 Muse requires the same SDK/host version coupling as Codex
 (`muse-code-sdk==1.4.24` matches `muse 1.4.24`); upgrade them together.
 Sessions are memory-only (`--no-session-log`) and the backend fails closed when
