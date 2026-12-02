@@ -173,7 +173,7 @@ workspace and ordinary CLI bookkeeping under <code>~/.claude</code>.</p>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="nt">"workspace_root"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/srv/workspaces"</span><span class="p">,</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="nt">"default_permission_mode"</span><span class="p">:</span><span class="w"> </span><span class="s2">"acceptEdits"</span><span class="p">,</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">  </span><span class="nt">"default_allowed_tools"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"Read"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Write"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Edit"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Bash"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Glob"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Grep"</span><span class="p">],</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="nt">"max_concurrency"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="nt">"max_concurrency"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span>
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">  </span><span class="nt">"auth_required"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span>
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">  </span><span class="nt">"sandbox_allowed_domains"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"api.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"codeload.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"uploads.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"raw.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"objects.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"release-assets.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"pypi.org"</span><span class="p">,</span><span class="w"> </span><span class="s2">"files.pythonhosted.org"</span><span class="p">,</span><span class="w"> </span><span class="s2">"registry.npmjs.org"</span><span class="p">]</span>
 <a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="p">}</span>
@@ -352,7 +352,7 @@ no credentials, launcher arguments or environment overrides are accepted
 (unknown fields are rejected with 422). <code>model</code> must be one of the models the
 session offers (otherwise 400 before any prompt); <code>AGSRV_AGY_MODEL</code> supplies a
 default. <code>sandbox</code> (default <code>true</code>) adds <code>--sandbox</code>; <code>false</code> is rejected with
-403 when <code>AGSRV_ALLOW_UNSANDBOXED=false</code>. All permission requests are denied.</p>
+403 unless <code>AGSRV_ALLOW_UNSANDBOXED=true</code>. All permission requests are denied.</p>
 <p>The response uses the non-Claude envelope:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="p">{</span><span class="w"> </span><span class="nt">"agent"</span><span class="p">:</span><span class="w"> </span><span class="s2">"agy"</span><span class="p">,</span><span class="w"> </span><span class="nt">"result"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span><span class="w"> </span><span class="nt">"model"</span><span class="p">:</span><span class="w"> </span><span class="s2">"gemini-4-hydrogen-high"</span><span class="p">,</span>
 <a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span><span class="nt">"is_error"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="nt">"duration_ms"</span><span class="p">:</span><span class="w"> </span><span class="mi">8123</span><span class="p">,</span>
@@ -375,8 +375,8 @@ JSON-RPC error answering the prompt, is a terminal failure: 200 with
 after <code>session/cancel</code>; an incompatible handshake or a missing login is 503.
 Durable jobs persist the same envelope; their error codes add
 <code>agent_protocol_error</code>, <code>agent_unavailable</code> and <code>model_unsupported</code>. The
-backend is disabled by default (<code>AGSRV_AGY_ENABLED=false</code>) and limited to one
-active turn across queries and jobs (<code>AGSRV_AGY_MAX_CONCURRENCY=1</code>). There is
+backend is disabled by default (<code>AGSRV_AGY_ENABLED=false</code>) and defaults to two
+active turns across queries and jobs (<code>AGSRV_AGY_MAX_CONCURRENCY=2</code>). There is
 no agy rate-limits route.</p>
 <h2 id="get-v1agents"><code>GET /v1/agents</code><a class="headerlink" href="#get-v1agents" title="Permanent link">&para;</a></h2>
 <p>Returns <code>claude</code>, <code>codex</code>, <code>muse</code> and <code>agy</code> objects with <code>enabled</code>, <code>healthy</code>, <code>default_model</code>,
@@ -385,7 +385,7 @@ and <code>supports</code> flags for <code>sandbox</code>, <code>network_access</
 per-request <code>sandbox</code> field (sandboxed by default, opt-out with <code>false</code>); it
 does not mean every turn is sandboxed. The <code>agy</code> entry also reports
 <code>version</code>, the last observed <code>agentInfo.version</code>; its health is a cached
-(~30 s) prompt-free <code>initialize</code> on a fresh child, and while its single slot is
+(~30 s) prompt-free <code>initialize</code> on a fresh child, and while its slots are
 busy the last cached value is served. Claude and Codex health probes are cached for approximately 30 seconds. Muse initialization follows the same cached (~30s) probe pattern, checking ephemeral durability and sandbox availability. Claude uses the local <code>/usage</code> command, without consuming tokens or allowance.</p>
 <p>Claude is <code>healthy</code> when the CLI is spawnable, the ephemeral <code>/usage</code> run does not
 return an error result, and the bundled CLI's <code>auth status</code> reports
@@ -447,7 +447,7 @@ running jobs remain nonterminal until their child processes are cleaned up.</p>
 prevents concurrent workers or overlapping instances from taking ownership. The default path is
 <code>~/.local/state/agsrv/jobs.sqlite3</code> (overridden by <code>AGSRV_JOBS_DB_PATH</code>).
 Nonterminal jobs are limited by <code>AGSRV_JOBS_MAX_PENDING=32</code>, canonical
-requests by <code>AGSRV_JOBS_MAX_PAYLOAD_BYTES=65536</code>, stored results by
+requests by <code>AGSRV_JOBS_MAX_PAYLOAD_BYTES=262144</code>, stored results by
 <code>AGSRV_JOBS_MAX_RESULT_BYTES=1048576</code>; saturation gives 429 and
 <code>Retry-After: 5</code>. Terminal jobs and idempotency keys are retained for
 <code>AGSRV_JOBS_RETENTION_SECONDS=86400</code> (24 hours). Garbage collection is
