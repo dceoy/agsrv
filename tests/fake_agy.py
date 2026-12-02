@@ -131,8 +131,9 @@ def prompt_turn(request_id: int) -> None:  # ruff: ignore[complex-structure]
         return
     update("agent_thought_chunk", "thinking")
     update("agent_message_chunk", "other session", session="other")
-    update("agent_message_chunk", "Hello, ")
-    update("agent_message_chunk", "world")
+    if not os.environ.get("FAKE_AGY_SILENT"):
+        update("agent_message_chunk", "Hello, ")
+        update("agent_message_chunk", "world")
     send({"id": 4242, "result": {}})  # unknown response id is ignored
     send({"id": 77, "method": "fs/read_text_file", "params": {"path": "/etc/passwd"}})
     record("fs_response", await_response(77))

@@ -22,6 +22,7 @@ disconnect, and retrieve the result later.
 | GET    | `/v1/agents/muse/rate-limits` | yes | Muse subscription usage |
 | POST   | `/v1/query`        | yes  | Run one agent query, return the result |
 | POST   | `/v1/jobs`        | yes  | Submit a durable asynchronous job (202)  |
+| GET    | `/v1/jobs`        | yes  | List your jobs (`?status=`, `?limit=`)   |
 | GET    | `/v1/jobs/{job_id}` | yes | Poll status and terminal result         |
 | POST   | `/v1/jobs/{job_id}/cancel` | yes | Request cancellation             |
 
@@ -97,6 +98,8 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_CLAUDE_ALLOWED_TOOLS`     | `Read,Write,Edit,Bash,Glob,Grep` | Claude: default auto-approve list (not a restriction; see below) |
 | `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `2`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
 | `AGSRV_MAX_TIMEOUT_SECONDS`      | `3600`                           | Default and maximum run duration                         |
+| `AGSRV_TURN_IDLE_SECONDS`        | `600`                            | A turn with no backend output for this long fails `idle_timeout` and frees its workspace lease |
+| `AGSRV_WORKSPACE_LEASE_WAIT_SECONDS` | `5`                          | How long a synchronous `/v1/query` waits for a busy workspace before HTTP 409 `workspace_busy` |
 | `AGSRV_JOBS_DB_PATH`             | `~/.local/state/agsrv/jobs.sqlite3` | Persistent SQLite database (single worker only) |
 | `AGSRV_JOBS_MAX_PENDING`         | `32`                             | Maximum queued and running jobs (429 when full) |
 | `AGSRV_JOBS_RETENTION_SECONDS`   | `86400`                          | Terminal record and idempotency-key retention (24 h) |
@@ -375,6 +378,9 @@ the precise health definitions.
   as an unprivileged user or in a container for real isolation.
   It is not a meaningful boundary on its own: with `Bash` auto-approved, the
   default posture is already shell-equivalent.
+  A request without `cwd` runs in a fresh per-turn scratch directory
+  (`<root>/.agsrv-scratch/<id>`, removed afterwards if left empty), so it never
+  leases the workspace root and cannot block other turns.
 - **Client disconnects.** Claude `POST /v1/query` promptly cancels the run and frees
   its concurrency slot when the client disconnects. Durable `/v1/jobs` runs
   are owned by the server and continue after the client disconnects.
@@ -402,11 +408,23 @@ A result with `is_error: true` is recorded as `failed`. Error codes are
 sanitized. Non-terminal jobs are bounded, and queue saturation returns 429
 with `Retry-After`. Expired terminal records and idempotency keys are removed
 after 24 hours by default. Jobs run in-process and **do not survive process
-termination**: after restart nonterminal records become `interrupted`
-without replaying filesystem or Git side effects. Only one uvicorn worker may
+termination**: after restart, jobs that had started (`running`) become
+`interrupted` without replaying filesystem or Git side effects. Jobs that were
+queued but never started (`started_at` is null) are re-validated against the
+current policy and re-scheduled; one that no longer validates fails with
+`revalidation_failed`. Only one uvicorn worker may
 use a given SQLite database; the server rejects concurrent owners via a lock
 file alongside the database. Synchronous queries and jobs targeting overlapping
-workspace directories are serialized. Oversized transcripts are omitted with
+workspace directories are serialized: a job waiting for the lease stays
+`queued` and reports `"waiting_for": "workspace"`, while a synchronous query
+fails fast with HTTP 409 `{"code": "workspace_busy"}` (and `Retry-After`) after
+`AGSRV_WORKSPACE_LEASE_WAIT_SECONDS`. A turn that produces no output for
+`AGSRV_TURN_IDLE_SECONDS` is torn down and fails `idle_timeout` (HTTP 504 for
+queries), releasing its lease. `GET /v1/jobs` lists the caller's jobs newest
+first (without result bodies) with `workspace` and `waiting_for`; filter with
+`?status=queued|running|succeeded|failed|cancelled|interrupted`. agy results
+expose `permission_denials` at the top level; a turn with no text is
+`empty_result`, or `permission_denied` when permissions were denied. Oversized transcripts are omitted with
 `messages_truncated: true` while retaining the final answer. If even the core
 result exceeds the size limit, `result_truncated: true` preserves a minimal
 outcome summary. Shared API keys represent one caller and authorize access to the

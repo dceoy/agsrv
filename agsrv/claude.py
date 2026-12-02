@@ -24,6 +24,7 @@ from claude_agent_sdk import (
     query,
 )
 
+from agsrv.idle import touch
 from agsrv.sandbox import (
     build_sandbox_settings,
     bundled_cli_path,
@@ -279,6 +280,7 @@ async def collect_result(
     model: str | None = None
     try:  # ruff: ignore[too-many-statements-in-try-clause]  # consume the complete stream
         async for message in stream:
+            touch()
             if isinstance(message, AssistantMessage):
                 model = message.model
             if include_messages:

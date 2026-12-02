@@ -248,7 +248,8 @@ def test_query_success(tmp_path: Path) -> None:
     assert body["messages"][2]["content"][0]["type"] == "tool_result"
     assert body["messages"][3]["content"] == "plain"
     assert runner.options is not None
-    assert runner.options.cwd == str(tmp_path.resolve())
+    scratch = tmp_path.resolve() / ".agsrv-scratch"
+    assert Path(runner.options.cwd).parent == scratch
     assert runner.options.permission_mode == "acceptEdits"
 
 

@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from agsrv.idle import touch
 from agsrv.sandbox import SANDBOX_DENIED_ENV_VARS
 
 if TYPE_CHECKING:
@@ -291,6 +292,18 @@ def deny_permission(params: object) -> dict[str, Any]:
     return {"outcome": {"outcome": "cancelled"}}
 
 
+def guard_code(result: str | None, permission_denials: int) -> str | None:
+    """Classify a turn that produced no text.
+
+    Returns:
+        ``permission_denied`` if tool permissions were denied and no result was
+        produced, ``empty_result`` for no result alone, else ``None``.
+    """
+    if result is not None:
+        return None
+    return "permission_denied" if permission_denials > 0 else "empty_result"
+
+
 def normalize_usage(raw: object) -> dict[str, Any] | None:
     """Normalize the ``session/prompt`` usage object.
 
@@ -426,6 +439,7 @@ class _Peer:
         stdout = cast("asyncio.StreamReader", self.process.stdout)
         try:
             while line := await stdout.readline():
+                touch()
                 await self._handle_line(line)
             self._fail(AgyProtocolError("agy closed the ACP stream"))
         except AgyProtocolError as exc:
@@ -694,7 +708,7 @@ async def _select_model(
     return requested, "session/set_model"
 
 
-async def run_agy(
+async def run_agy(  # ruff: ignore[too-many-locals]
     *,
     prompt: str,
     cwd: str,
@@ -757,11 +771,17 @@ async def run_agy(
                 peer.request("session/close", {"sessionId": session_id}),
                 CLOSE_TIMEOUT_SECONDS,
             )
+        text = "".join(peer.chunks) or None
+        guard = guard_code(text, peer.permission_denials)
         return {
             "agent": "agy",
-            "result": "".join(peer.chunks) or None,
+            "result": text,
             "model": reported,
-            "is_error": error_code is not None or stop_reason != SUCCESS_STOP_REASON,
+            "is_error": guard is not None
+            or error_code is not None
+            or stop_reason != SUCCESS_STOP_REASON,
+            "error_code": guard,
+            "permission_denials": peer.permission_denials,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "usage": normalize_usage(result.get("usage")),
             "backend": {

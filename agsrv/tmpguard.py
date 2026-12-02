@@ -149,6 +149,42 @@ def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
         raise OSError(code, os.strerror(code), dst)
 
 
+SCRATCH_DIR = ".agsrv-scratch"
+_SCRATCH_DEPTH = 2
+
+
+def _make_scratch(root_fd: int, name: str) -> None:
+    """Create ``SCRATCH_DIR/name`` below the root descriptor.
+
+    Raises:
+        TmpdirError: If the directory cannot be created.
+    """
+    for _ in range(3):  # a concurrent close may remove the parent between calls
+        with suppress(FileExistsError):
+            os.mkdir(SCRATCH_DIR, 0o700, dir_fd=root_fd)
+        parent = os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileNotFoundError:
+            continue
+        finally:
+            os.close(parent)
+        return
+    msg = "cannot create scratch directory"
+    raise TmpdirError(msg)
+
+
+def _remove_scratch(root_fd: int, name: str) -> None:
+    """Remove an unused scratch directory (and the parent once empty)."""
+    with suppress(OSError):
+        parent = os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        try:
+            os.rmdir(name, dir_fd=parent)
+        finally:
+            os.close(parent)
+        os.rmdir(SCRATCH_DIR, dir_fd=root_fd)
+
+
 def _walk(root_fd: int, parts: tuple[str, ...]) -> int:
     """Open a descendant by descending one no-follow component at a time.
 
@@ -192,6 +228,7 @@ class Admitted:
     fd: int
     stage_fd: int
     _closed: bool = field(default=False, repr=False)
+    scratch: bool = False
 
     def revalidate(self) -> None:
         """Re-walk from the root and require the same directory object.
@@ -213,6 +250,8 @@ class Admitted:
         if not self._closed:
             self._closed = True
             os.close(self.fd)
+            if self.scratch:
+                _remove_scratch(self.anchors.root_fd, self.parts[-1])
             self.anchors.release()
 
 
@@ -304,19 +343,22 @@ class Anchors:
         Raises:
             HTTPException: 503 if the directory cannot be opened safely.
         """
-        try:
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
             self.open()
             parts = cwd.relative_to(self.root_path).parts
+            scratch = len(parts) == _SCRATCH_DEPTH and parts[0] == SCRATCH_DIR
+            if scratch:
+                _make_scratch(self.root_fd, parts[1])
             stage_fd = self._stage_for(cwd)
             fd = _walk(self.root_fd, parts)
-        except (TmpdirError, ValueError) as exc:
+        except (TmpdirError, ValueError, OSError) as exc:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 f"Cannot prepare turn temporary directory: {exc}",
             ) from exc
         self._live += 1
         self._idle.clear()
-        return Admitted(self, cwd, parts, fd, stage_fd)
+        return Admitted(self, cwd, parts, fd, stage_fd, scratch=scratch)
 
     def release(self) -> None:
         """Record that one admitted descriptor was closed."""

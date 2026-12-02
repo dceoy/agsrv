@@ -139,6 +139,8 @@ class AgyQueryResponse(BaseModel):
     result: str | None
     model: str | None
     is_error: bool
+    error_code: str | None = None
+    permission_denials: int = 0
     duration_ms: int
     usage: dict[str, Any] | None
     backend: dict[str, Any]

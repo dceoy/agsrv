@@ -9,7 +9,7 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from importlib.metadata import version as _package_version
 from typing import TYPE_CHECKING, Annotated, Any, TypeVar, cast
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -23,6 +23,7 @@ from agsrv.claude import (
     collect_result,
 )
 from agsrv.config import Settings
+from agsrv.idle import IdleTimeoutError, idle_guard
 from agsrv.jobs import JobManager
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
@@ -68,6 +69,7 @@ _pump_tasks: set[asyncio.Task[Any]] = set()
 T = TypeVar("T")
 
 Auth = Depends(auth_dependency)
+IDLE_DETAIL = {"code": "idle_timeout", "message": "agent made no progress"}
 
 
 async def _prepare(
@@ -342,7 +344,9 @@ async def _await_codex(
         raise
 
 
-async def _codex_query(body: CodexQueryRequest, request: Request) -> dict[str, Any]:
+async def _codex_query(  # ruff: ignore[complex-structure]
+    body: CodexQueryRequest, request: Request
+) -> dict[str, Any]:
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
     cwd = resolve_cwd(settings, body.cwd)
@@ -367,8 +371,11 @@ async def _codex_query(body: CodexQueryRequest, request: Request) -> dict[str, A
 
         async def execute() -> dict[str, Any]:
             async with (
-                request.app.state.jobs.workspace(cwd),
+                request.app.state.jobs.workspace(
+                    cwd, wait=settings.workspace_lease_wait_seconds
+                ),
                 turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                idle_guard(settings.turn_idle_seconds),
             ):
                 return await codex.run_codex(
                     prompt=body.prompt,
@@ -396,6 +403,10 @@ async def _codex_query(body: CodexQueryRequest, request: Request) -> dict[str, A
         ) from exc
     except HTTPException:
         raise
+    except IdleTimeoutError as exc:
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT, detail=IDLE_DETAIL
+        ) from exc
     except Exception as exc:
         logger.exception("Codex execution failed")
         raise HTTPException(
@@ -505,8 +516,11 @@ async def _agy_query(  # ruff: ignore[complex-structure]
 
             async def execute() -> dict[str, Any]:
                 async with (
-                    request.app.state.jobs.workspace(cwd),
+                    request.app.state.jobs.workspace(
+                        cwd, wait=settings.workspace_lease_wait_seconds
+                    ),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                    idle_guard(settings.turn_idle_seconds),
                 ):
                     return await agy.run_agy(
                         prompt=body.prompt,
@@ -531,6 +545,10 @@ async def _agy_query(  # ruff: ignore[complex-structure]
         ) from exc
     except HTTPException:
         raise
+    except IdleTimeoutError as exc:
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT, detail=IDLE_DETAIL
+        ) from exc
     except agy.AgyModelError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     except agy.AgyUnavailableError as exc:
@@ -720,7 +738,9 @@ async def _muse_query(  # ruff: ignore[complex-structure]
 
     async def execute() -> dict[str, Any]:
         async with (
-            request.app.state.jobs.workspace(cwd),
+            request.app.state.jobs.workspace(
+                cwd, wait=settings.workspace_lease_wait_seconds
+            ),
             _muse_slot(request.app) as lease,
         ):
             if not await _muse_available(request.app, lease=lease):
@@ -728,7 +748,10 @@ async def _muse_query(  # ruff: ignore[complex-structure]
                     status.HTTP_503_SERVICE_UNAVAILABLE,
                     "Muse is disabled or unavailable",
                 )
-            async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
+            async with (
+                turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                idle_guard(settings.turn_idle_seconds),
+            ):
                 return await muse.run_muse(
                     prompt=body.prompt,
                     cwd=str(cwd),
@@ -766,6 +789,10 @@ async def _muse_query(  # ruff: ignore[complex-structure]
         raise
     except HTTPException:
         raise
+    except IdleTimeoutError as exc:
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT, detail=IDLE_DETAIL
+        ) from exc
     except Exception as exc:
         logger.exception("Muse execution failed")
         raise HTTPException(
@@ -913,7 +940,9 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             async with asyncio.timeout(timeout):
                 async with (
-                    app.state.jobs.workspace(cwd),
+                    app.state.jobs.workspace(
+                        cwd, wait=settings.workspace_lease_wait_seconds
+                    ),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 ):
                     options = build_options(body, settings, cwd, home, tmpdir)
@@ -1129,15 +1158,18 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                         "Claude is disabled or unavailable",
                     )
                 async with (
-                    request.app.state.jobs.workspace(cwd),
+                    request.app.state.jobs.workspace(
+                        cwd, wait=settings.workspace_lease_wait_seconds
+                    ),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 ):
                     options = build_options(body, settings, cwd, home, tmpdir)
                     options_built = True
                     stream = agent_runner.stream(body.prompt, options)
-                    async with aclosing(
-                        cast("AsyncGenerator[Message]", stream)
-                    ) as messages:
+                    async with (
+                        idle_guard(settings.turn_idle_seconds, kill_cwd=str(cwd)),
+                        aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
+                    ):
                         return await collect_result(
                             messages, include_messages=body.include_messages
                         )
@@ -1151,6 +1183,10 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
             ) from exc
         except HTTPException:
             raise
+        except IdleTimeoutError as exc:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT, detail=IDLE_DETAIL
+            ) from exc
         except SandboxSetupError as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
         except AgentExecutionError as exc:
@@ -1213,6 +1249,18 @@ def _add_job_routes(app: FastAPI) -> None:
             request.app.state.jobs.submit(body, authorization, idempotency_key),
         )
 
+    @app.get("/v1/jobs", dependencies=[Auth])
+    async def list_jobs(  # pyright: ignore[reportUnusedFunction]
+        request: Request,
+        status_filter: Annotated[str | None, Query(alias="status")] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        return cast(
+            "dict[str, Any]",
+            request.app.state.jobs.list(authorization, status_filter, limit),
+        )
+
     @app.get("/v1/jobs/{job_id}", dependencies=[Auth])
     async def get_job(  # pyright: ignore[reportUnusedFunction]
         job_id: str,
@@ -1231,7 +1279,7 @@ def _add_job_routes(app: FastAPI) -> None:
             "dict[str, Any]", request.app.state.jobs.cancel(job_id, authorization)
         )
 
-    _ = (submit_job, get_job, cancel_job)
+    _ = (submit_job, list_jobs, get_job, cancel_job)
 
 
 def create_app(

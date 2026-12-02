@@ -5,11 +5,13 @@ from __future__ import annotations
 import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
+from uuid import uuid4
 
 from fastapi import Header, HTTPException, Request, status
 
 from agsrv import agy
 from agsrv.sandbox import SandboxSetupError, service_home
+from agsrv.tmpguard import SCRATCH_DIR
 
 if TYPE_CHECKING:
     from agsrv.config import Settings
@@ -63,7 +65,9 @@ def resolve_cwd(settings: Settings, cwd: str | None) -> Path:
 
     Args:
         settings: Server settings.
-        cwd: Requested directory (relative to the root, or absolute).
+        cwd: Requested directory (relative to the root, or absolute). ``None``
+            resolves to a fresh per-turn scratch subdirectory of the root, so
+            the root itself is never leased or used as a working directory.
 
     Returns:
         Resolved existing directory.
@@ -73,7 +77,8 @@ def resolve_cwd(settings: Settings, cwd: str | None) -> Path:
     """
     base = settings.workspace_root.resolve()
     if cwd is None:
-        candidate = base
+        # Created at admission and removed when the turn ends, if still empty.
+        candidate = base / SCRATCH_DIR / uuid4().hex
     else:
         path = Path(cwd)
         candidate = path if path.is_absolute() else base / path
@@ -83,7 +88,7 @@ def resolve_cwd(settings: Settings, cwd: str | None) -> Path:
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN, "cwd is outside the workspace root"
             )
-        is_dir = resolved.is_dir()
+        is_dir = cwd is None or resolved.is_dir()
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "cwd is not a valid path"
