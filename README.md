@@ -419,7 +419,9 @@ termination**: after restart, jobs that had started (`running`) become
 `interrupted` without replaying filesystem or Git side effects. Jobs that were
 queued but never started (`started_at` is null) are re-validated against the
 current policy and re-scheduled; one that no longer validates fails with
-`revalidation_failed`. Only one uvicorn worker may
+`revalidation_failed` (this includes a job whose explicit `cwd` was an empty
+scratch directory, since empty scratch directories are removed at startup), and
+any beyond `AGSRV_JOBS_MAX_PENDING` fail with `queue_full`. Only one uvicorn worker may
 use a given SQLite database; the server rejects concurrent owners via a lock
 file alongside the database. Synchronous queries and jobs targeting overlapping
 workspace directories are serialized: a job waiting for the lease stays
