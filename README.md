@@ -98,7 +98,7 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_CLAUDE_ALLOWED_TOOLS`     | `Read,Write,Edit,Bash,Glob,Grep` | Claude: default auto-approve list (not a restriction; see below) |
 | `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `2`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
 | `AGSRV_MAX_TIMEOUT_SECONDS`      | `3600`                           | Default and maximum run duration                         |
-| `AGSRV_TURN_IDLE_SECONDS`        | `600`                            | A turn with no backend output for this long fails `idle_timeout` and frees its workspace lease |
+| `AGSRV_TURN_IDLE_SECONDS`        | `1800`                           | A turn with no backend output for this long fails `idle_timeout` and frees its workspace lease. Keep it above the longest single tool call (Claude's `Bash` tool allows up to 600 s of silence) |
 | `AGSRV_WORKSPACE_LEASE_WAIT_SECONDS` | `5`                          | How long a synchronous `/v1/query` waits for a busy workspace before HTTP 409 `workspace_busy` |
 | `AGSRV_JOBS_DB_PATH`             | `~/.local/state/agsrv/jobs.sqlite3` | Persistent SQLite database (single worker only) |
 | `AGSRV_JOBS_MAX_PENDING`         | `32`                             | Maximum queued and running jobs (429 when full) |
@@ -380,7 +380,14 @@ the precise health definitions.
   default posture is already shell-equivalent.
   A request without `cwd` runs in a fresh per-turn scratch directory
   (`<root>/.agsrv-scratch/<id>`, removed afterwards if left empty), so it never
-  leases the workspace root and cannot block other turns.
+  leases the workspace root and cannot block other turns. A scratch directory
+  that holds output is kept; pass its path (as shown in the job's `workspace`)
+  as an explicit `cwd` to continue in it. Empty leftovers from crashed turns are
+  removed at startup. If `.agsrv-scratch` is replaced by a symlink or file, it
+  is unlinked (never followed) and recreated on the next request.
+  **Breaking change (0.7.1):** omitting `cwd` used to run in the workspace root;
+  it now runs in an empty scratch directory. Clients that relied on root files
+  must send `cwd: "."` explicitly.
 - **Client disconnects.** Claude `POST /v1/query` promptly cancels the run and frees
   its concurrency slot when the client disconnects. Durable `/v1/jobs` runs
   are owned by the server and continue after the client disconnects.
@@ -420,11 +427,16 @@ workspace directories are serialized: a job waiting for the lease stays
 fails fast with HTTP 409 `{"code": "workspace_busy"}` (and `Retry-After`) after
 `AGSRV_WORKSPACE_LEASE_WAIT_SECONDS`. A turn that produces no output for
 `AGSRV_TURN_IDLE_SECONDS` is torn down and fails `idle_timeout` (HTTP 504 for
-queries), releasing its lease. `GET /v1/jobs` lists the caller's jobs newest
+queries), releasing its lease. On idle timeout the turn's whole process tree
+(CLI and tool grandchildren, identified by a per-turn environment marker) is
+killed; processes of other requests and the health probe are not. A single tool
+call that stays silent longer than the idle limit is aborted, so size it above
+your longest build or test step. `GET /v1/jobs` lists the caller's jobs newest
 first (without result bodies) with `workspace` and `waiting_for`; filter with
 `?status=queued|running|succeeded|failed|cancelled|interrupted`. agy results
 expose `permission_denials` at the top level; a turn with no text is
-`empty_result`, or `permission_denied` when permissions were denied. Oversized transcripts are omitted with
+`empty_result`, or `permission_denied` when permissions were denied; a JSON-RPC
+failure of the turn reports `agy_rpc_error` (numeric code in `backend.error_code`). Oversized transcripts are omitted with
 `messages_truncated: true` while retaining the final answer. If even the core
 result exceeds the size limit, `result_truncated: true` preserves a minimal
 outcome summary. Shared API keys represent one caller and authorize access to the

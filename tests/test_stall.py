@@ -9,6 +9,7 @@ import os
 import sqlite3
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +20,14 @@ from fastapi.testclient import TestClient
 
 from agsrv import muse
 from agsrv.config import Settings
-from agsrv.idle import IdleTimeoutError, _children, idle_guard, touch
+from agsrv.idle import (
+    TURN_MARK_ENV,
+    IdleTimeoutError,
+    _turn_pids,
+    idle_guard,
+    new_turn_mark,
+    touch,
+)
 from agsrv.main import create_app
 from agsrv.security import SCRATCH_DIR, resolve_cwd
 from agsrv.tmpguard import TmpdirError, _make_scratch  # pyright: ignore[reportPrivateUsage]
@@ -27,7 +35,6 @@ from tests.test_main import FakeRunner, canned
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from claude_agent_sdk import ClaudeAgentOptions, Message
 
@@ -88,6 +95,7 @@ def test_sync_query_fails_fast_when_workspace_busy(tmp_path: Path) -> None:
         assert time.monotonic() - started < 5
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "workspace_busy"
+        assert response.headers["Retry-After"]
         ok = client.post("/v1/query", headers=AUTH, json={**BODY, "cwd": "w"})
         assert ok.status_code == 200
 
@@ -171,37 +179,65 @@ async def test_idle_guard_passes_outer_deadline_through() -> None:
             await asyncio.sleep(5)
 
 
+def _gone(pid: int) -> bool:
+    """Whether ``pid`` has exited (a zombie counts as gone)."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return text.rsplit(")", 1)[1].split()[0] == "Z"
+
+
+async def _spawn(mark: str | None, cwd: str, *argv: str) -> asyncio.subprocess.Process:
+    env = {**os.environ, **({TURN_MARK_ENV: mark} if mark else {})}
+    return await asyncio.create_subprocess_exec(*argv, cwd=cwd, env=env)
+
+
 @pytest.mark.asyncio
-async def test_idle_guard_kills_stray_child(tmp_path: Path) -> None:
-    """Only children spawned in the turn's cwd during the turn are killed."""
-    other = await asyncio.create_subprocess_exec("sleep", "60", cwd="/")
+async def test_idle_guard_kills_only_the_turns_process_tree(tmp_path: Path) -> None:
+    """The marked CLI and its grandchild die; a same-cwd bystander survives."""
+    mark = new_turn_mark()
+    root = str(tmp_path.resolve())
+    bystander = await _spawn(None, root, "sleep", "60")  # e.g. the health probe
     process: asyncio.subprocess.Process | None = None
     with pytest.raises(IdleTimeoutError):
-        async with idle_guard(0.2, kill_cwd=str(tmp_path.resolve())):
-            process = await asyncio.create_subprocess_exec("sleep", "60", cwd=tmp_path)
+        async with idle_guard(0.3, kill_mark=mark):
+            process = await _spawn(
+                mark,
+                root,
+                "sh",
+                "-c",
+                "env -i /bin/sleep 60 & echo $! > child.pid; wait",
+            )
             await asyncio.sleep(5)
     assert process is not None
     await asyncio.wait_for(process.wait(), 5)
     assert process.returncode == -9
-    assert other.returncode is None
-    other.kill()
-    await other.wait()
+    grandchild = int((tmp_path / "child.pid").read_text())
+    for _ in range(100):
+        if _gone(grandchild):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("grandchild survived")
+    assert bystander.returncode is None
+    bystander.kill()
+    await bystander.wait()
 
 
 @pytest.mark.asyncio
-async def test_children_skips_unreadable_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child whose cwd cannot be read is ignored."""
-    child = await asyncio.create_subprocess_exec("sleep", "60")
-
-    def unreadable(_self: object) -> str:
-        raise OSError
-
-    monkeypatch.setattr("pathlib.Path.readlink", unreadable)
-    assert child.pid not in _children()
-    monkeypatch.undo()
-    assert child.pid in _children()
-    child.kill()
-    await child.wait()
+async def test_turn_pids_ignores_unreadable_and_other_marks() -> None:
+    """Unmarked processes and other turns' marks are never selected."""
+    mine, other = new_turn_mark(), new_turn_mark()
+    first = await _spawn(mine, "/", "sleep", "60")
+    second = await _spawn(other, "/", "sleep", "60")
+    found = _turn_pids(mine)
+    assert first.pid in found
+    assert second.pid not in found
+    assert _turn_pids(new_turn_mark()) == set()
+    for child in (first, second):
+        child.kill()
+        await child.wait()
 
 
 def test_cwd_none_never_leases_root(tmp_path: Path) -> None:
@@ -276,7 +312,7 @@ def test_new_settings_validate() -> None:
         Settings(turn_idle_seconds=0)
     with pytest.raises(ValueError, match="WORKSPACE_LEASE_WAIT_SECONDS"):
         Settings(workspace_lease_wait_seconds=-1)
-    assert Settings().turn_idle_seconds == 600.0
+    assert Settings().turn_idle_seconds == 1800.0
 
 
 def test_scratch_is_created_on_admission_and_removed_on_close(tmp_path: Path) -> None:
@@ -285,13 +321,13 @@ def test_scratch_is_created_on_admission_and_removed_on_close(tmp_path: Path) ->
     with TestClient(create_app(settings, FakeRunner())) as client:
         anchors = client.app.state.anchors  # type: ignore[attr-defined]
         path = resolve_cwd(settings, None)
-        admitted = anchors.admit(path)
+        admitted = anchors.admit(path, scratch=True)
         assert path.is_dir()
         assert (path.stat().st_mode & 0o777) == 0o700
         admitted.close()
         assert not (tmp_path / SCRATCH_DIR).exists()
         # Output left by the agent is never deleted.
-        kept = anchors.admit(resolve_cwd(settings, None))
+        kept = anchors.admit(resolve_cwd(settings, None), scratch=True)
         (kept.path / "result.txt").write_text("x", encoding="utf-8")
         kept.close()
         assert (kept.path / "result.txt").exists()
@@ -450,3 +486,172 @@ def test_scratch_creation_gives_up(
             _make_scratch(fd, "x")
     finally:
         os.close(fd)
+
+
+def test_explicit_existing_scratch_dir_is_usable_as_cwd(tmp_path: Path) -> None:
+    """A scratch directory left with output (or empty) can be an explicit cwd."""
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings, FakeRunner())) as client:
+        anchors = client.app.state.anchors  # type: ignore[attr-defined]
+        kept = anchors.admit(resolve_cwd(settings, None), scratch=True)
+        (kept.path / "result.txt").write_text("x", encoding="utf-8")
+        kept.close()
+        rel = f"{SCRATCH_DIR}/{kept.path.name}"
+        for _ in range(2):  # the explicit turn must not remove it on close
+            response = client.post("/v1/query", headers=AUTH, json={**BODY, "cwd": rel})
+            assert response.status_code == 200
+        assert (kept.path / "result.txt").exists()
+        empty = tmp_path / SCRATCH_DIR / "empty"
+        empty.mkdir()
+        response = client.post(
+            "/v1/query", headers=AUTH, json={**BODY, "cwd": f"{SCRATCH_DIR}/empty"}
+        )
+        assert response.status_code == 200
+        assert empty.is_dir()  # explicit cwd is never rmdir'ed
+        job = client.post("/v1/jobs", headers=AUTH, json={**BODY, "cwd": rel}).json()[
+            "job_id"
+        ]
+        assert _wait(client, job)["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_planted_scratch_symlink_is_recovered(tmp_path: Path, inside: bool) -> None:
+    """A symlink at .agsrv-scratch is replaced, not followed, and not sticky."""
+    root = tmp_path / "root"
+    root.mkdir()
+    target = (root / "elsewhere") if inside else (tmp_path / "outside")
+    target.mkdir()
+    (root / SCRATCH_DIR).symlink_to(target)
+    settings = _settings(root, jobs_db_path=tmp_path / "jobs.db")
+    with TestClient(create_app(settings, FakeRunner())) as client:
+        response = client.post(
+            "/v1/query",
+            headers=AUTH,
+            json={"agent": "claude", "prompt": "x", "sandbox": False},
+        )
+        assert response.status_code == 200
+        assert list(target.iterdir()) == []  # nothing written through the link
+        assert not (root / SCRATCH_DIR).is_symlink()
+
+
+def test_scratch_obstruction_that_is_a_file_is_recovered(tmp_path: Path) -> None:
+    """A regular file at .agsrv-scratch is replaced by the real directory."""
+    (tmp_path / SCRATCH_DIR).write_text("x", encoding="utf-8")
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings, FakeRunner())) as client:
+        assert client.post("/v1/query", headers=AUTH, json=BODY).status_code == 200
+
+
+def test_startup_sweeps_empty_scratch_dirs_only(tmp_path: Path) -> None:
+    """Empty leftovers vanish at startup; directories with output stay."""
+    (tmp_path / SCRATCH_DIR / "empty").mkdir(parents=True)
+    (tmp_path / SCRATCH_DIR / "full").mkdir()
+    (tmp_path / SCRATCH_DIR / "full" / "out").write_text("x", encoding="utf-8")
+    with TestClient(create_app(_settings(tmp_path), FakeRunner())):
+        assert not (tmp_path / SCRATCH_DIR / "empty").exists()
+        assert (tmp_path / SCRATCH_DIR / "full" / "out").exists()
+
+
+def test_restart_enforces_pending_limit_for_requeued_jobs(tmp_path: Path) -> None:
+    """Boot-time requeue fails jobs beyond a lowered pending limit."""
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings, FakeRunner())):
+        pass
+    request = '{"agent":"claude","prompt":"again","sandbox":false}'
+    _insert(settings.jobs_db_path, "a", "queued", None, request)
+    _insert(settings.jobs_db_path, "b", "queued", None, request)
+    with TestClient(create_app(replace(settings, jobs_max_pending=1), FakeRunner())):
+        for _ in range(500):
+            with sqlite3.connect(settings.jobs_db_path) as db:
+                rows = dict(db.execute("SELECT job_id, status FROM jobs").fetchall())
+            if rows["a"] == "succeeded":
+                break
+            time.sleep(0.01)
+    with sqlite3.connect(settings.jobs_db_path) as db:
+        code = db.execute("SELECT error_code FROM jobs WHERE job_id='b'").fetchone()[0]
+    assert rows["a"] == "succeeded"
+    assert code == "queue_full"
+
+
+def test_restart_requeue_fails_when_space_check_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Boot-time requeue re-runs the free-space check."""
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings, FakeRunner())):
+        pass
+    _insert(
+        settings.jobs_db_path,
+        "a",
+        "queued",
+        None,
+        '{"agent":"claude","prompt":"again","sandbox":false}',
+    )
+
+    def full(*_args: object) -> None:
+        raise HTTPException(507, "no space")
+
+    monkeypatch.setattr("agsrv.jobs.check_space", full)
+    with TestClient(create_app(settings, FakeRunner())):
+        pass
+    with sqlite3.connect(settings.jobs_db_path) as db:
+        row = db.execute(
+            "SELECT status, error_code FROM jobs WHERE job_id='a'"
+        ).fetchone()
+    assert row == ("failed", "revalidation_failed")
+
+
+def test_dangling_scratch_symlink_is_recovered(tmp_path: Path) -> None:
+    """A dangling symlink at .agsrv-scratch is replaced too."""
+    (tmp_path / SCRATCH_DIR).symlink_to(tmp_path / "nowhere")
+    with TestClient(create_app(_settings(tmp_path), FakeRunner())) as client:
+        assert client.post("/v1/query", headers=AUTH, json=BODY).status_code == 200
+
+
+def test_unremovable_scratch_obstruction_is_a_clear_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the planted entry cannot be removed, fail with a 503 naming it."""
+    (tmp_path / SCRATCH_DIR).symlink_to(tmp_path)
+    real_unlink = os.unlink
+
+    def deny(path: str, *args: Any, **kwargs: Any) -> None:  # ruff: ignore[any-type]
+        if path == SCRATCH_DIR:
+            raise PermissionError
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("agsrv.tmpguard.os.unlink", deny)
+    with TestClient(create_app(_settings(tmp_path), FakeRunner())) as client:
+        response = client.post("/v1/query", headers=AUTH, json=BODY)
+        assert response.status_code == 503
+        assert SCRATCH_DIR in response.json()["detail"]
+
+
+def test_scratch_admission_rejects_non_scratch_path(tmp_path: Path) -> None:
+    """scratch=True only accepts a fresh path directly below the scratch parent."""
+    with TestClient(create_app(_settings(tmp_path), FakeRunner())) as client:
+        (tmp_path / "w").mkdir()
+        with pytest.raises(HTTPException) as info:
+            client.app.state.anchors.admit(tmp_path / "w", scratch=True)  # type: ignore[attr-defined]
+        assert info.value.status_code == 503
+
+
+def test_scratch_parent_vanishing_while_unlinking_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the planted entry disappears under us, admission simply retries."""
+    (tmp_path / SCRATCH_DIR).symlink_to(tmp_path / "nowhere")
+    real_unlink = os.unlink
+    calls: list[str] = []
+
+    def vanish(path: str, *args: Any, **kwargs: Any) -> None:  # ruff: ignore[any-type]
+        if path == SCRATCH_DIR and not calls:
+            calls.append(path)
+            real_unlink(path, *args, **kwargs)
+            raise FileNotFoundError
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("agsrv.tmpguard.os.unlink", vanish)
+    with TestClient(create_app(_settings(tmp_path), FakeRunner())) as client:
+        assert client.post("/v1/query", headers=AUTH, json=BODY).status_code == 200
+    assert calls

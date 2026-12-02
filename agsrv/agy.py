@@ -773,6 +773,9 @@ async def run_agy(  # ruff: ignore[too-many-locals]
             )
         text = "".join(peer.chunks) or None
         guard = guard_code(text, peer.permission_denials)
+        if error_code is not None and guard == "empty_result":
+            # Keep the real failure visible; the numeric code is in ``backend``.
+            guard = "agy_rpc_error"
         return {
             "agent": "agy",
             "result": text,

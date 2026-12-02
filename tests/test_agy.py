@@ -479,6 +479,7 @@ async def test_prompt_rpc_error_is_terminal_failure(fake: Fake) -> None:
     result = await fake.run()
     assert result["is_error"] is True
     assert result["backend"]["error_code"] == -32603
+    assert result["error_code"] == "agy_rpc_error"  # not masked as empty_result
     assert result["backend"]["stop_reason"] is None
     assert result["usage"] is None
     assert "secret" not in json.dumps(result)

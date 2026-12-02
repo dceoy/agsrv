@@ -23,7 +23,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from agsrv import agy, codex, muse
 from agsrv.claude import AgentExecutionError, build_options, collect_result
-from agsrv.idle import IdleTimeoutError, idle_guard
+from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
     AgyQueryRequest,
@@ -195,12 +195,31 @@ class JobManager:
         except RuntimeError:  # no loop to schedule on: leave them queued
             logger.warning("cannot reschedule %d queued jobs: no event loop", len(rows))
             return
-        for row in rows:
+        settings: Settings = self.app.state.settings
+        with closing(self._connect()) as db:
+            total = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+            ).fetchone()[0]
+        excess = max(0, total - settings.jobs_max_pending)  # limit lowered since
+        for index, row in enumerate(rows):
+            if index >= len(rows) - excess:  # newest jobs yield first
+                logger.warning("queued job %s exceeds pending limit", row["job_id"])
+                self._finish(row["job_id"], "failed", None, "queue_full")
+                continue
             try:
                 body = _REQUEST.validate_json(row["request_json"])
-                admitted = self.app.state.anchors.admit(self._validate(body))
+                admitted = self.app.state.anchors.admit(
+                    self._validate(body), scratch=body.cwd is None
+                )
             except (ValidationError, HTTPException, OSError, ValueError):
                 logger.warning("queued job %s failed revalidation", row["job_id"])
+                self._finish(row["job_id"], "failed", None, "revalidation_failed")
+                continue
+            try:
+                check_space(settings, self.app.state.anchors, admitted)
+            except HTTPException:
+                admitted.close()
+                logger.warning("queued job %s: insufficient space", row["job_id"])
                 self._finish(row["job_id"], "failed", None, "revalidation_failed")
                 continue
             with closing(self._connect()) as db:
@@ -285,7 +304,9 @@ class JobManager:
             or not idempotency_key.isprintable()
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Idempotency-Key")
-        admitted = self.app.state.anchors.admit(self._validate(body))
+        admitted = self.app.state.anchors.admit(
+            self._validate(body), scratch=body.cwd is None
+        )
         try:
             return self._enqueue(body, authorization, idempotency_key, admitted)
         except BaseException:
@@ -601,10 +622,12 @@ class JobManager:
                 async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
                     home = service_home() if body.sandbox else None
                     options = build_options(body, settings, cwd, home, tmpdir)
+                    mark = new_turn_mark()
+                    options.env = {**options.env, TURN_MARK_ENV: mark}
                     runner = self.app.state.runner
                     stream = runner.stream(body.prompt, options)
                     async with (
-                        idle_guard(idle, kill_cwd=str(cwd)),
+                        idle_guard(idle, kill_mark=mark),
                         aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
                     ):
                         result = await collect_result(

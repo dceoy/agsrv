@@ -77,18 +77,20 @@ def resolve_cwd(settings: Settings, cwd: str | None) -> Path:
     """
     base = settings.workspace_root.resolve()
     if cwd is None:
-        # Created at admission and removed when the turn ends, if still empty.
-        candidate = base / SCRATCH_DIR / uuid4().hex
-    else:
-        path = Path(cwd)
-        candidate = path if path.is_absolute() else base / path
+        # Created at admission (``admit(..., scratch=True)``) and removed when
+        # the turn ends, if still empty. Deliberately not ``resolve()``d: a
+        # planted ``SCRATCH_DIR`` symlink must not turn this into an escape or a
+        # sticky 403; admission creates it with no-follow operations.
+        return base / SCRATCH_DIR / uuid4().hex
+    path = Path(cwd)
+    candidate = path if path.is_absolute() else base / path
     try:
         resolved = candidate.resolve()
         if not resolved.is_relative_to(base):
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN, "cwd is outside the workspace root"
             )
-        is_dir = cwd is None or resolved.is_dir()
+        is_dir = resolved.is_dir()
     except (ValueError, OSError, RuntimeError) as exc:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "cwd is not a valid path"

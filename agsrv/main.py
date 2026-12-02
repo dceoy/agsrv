@@ -23,7 +23,7 @@ from agsrv.claude import (
     collect_result,
 )
 from agsrv.config import Settings
-from agsrv.idle import IdleTimeoutError, idle_guard
+from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
 from agsrv.jobs import JobManager
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
@@ -108,7 +108,7 @@ async def _prepare(
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Claude is disabled or unavailable"
         )
-    admitted = request.app.state.anchors.admit(cwd)
+    admitted = request.app.state.anchors.admit(cwd, scratch=body.cwd is None)
     try:
         check_space(settings, request.app.state.anchors, admitted)
         return await _prepare_admitted(request, body, admitted, timeout)
@@ -356,7 +356,7 @@ async def _codex_query(  # ruff: ignore[complex-structure]
             status.HTTP_400_BAD_REQUEST,
             f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
         )
-    admitted = anchors.admit(cwd)
+    admitted = anchors.admit(cwd, scratch=body.cwd is None)
     handed_off = False
     lease: _SlotLease | None = None
     try:  # ruff: ignore[too-many-statements-in-try-clause]
@@ -508,7 +508,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
         )
-    admitted = anchors.admit(cwd)
+    admitted = anchors.admit(cwd, scratch=body.cwd is None)
     handed_off = False
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         check_space(settings, anchors, admitted)
@@ -734,7 +734,7 @@ async def _muse_query(  # ruff: ignore[complex-structure]
         )
     # Admission and the cheap preflight precede any queueing, as for the
     # other agent paths; the descriptor is released when the task finishes.
-    admitted = anchors.admit(cwd)
+    admitted = anchors.admit(cwd, scratch=body.cwd is None)
 
     async def execute() -> dict[str, Any]:
         async with (
@@ -1102,7 +1102,7 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
             Field(discriminator="agent"),
         ],
     )
-    async def run_query(  # ruff: ignore[complex-structure, too-many-statements, too-many-branches]  # pyright: ignore[reportUnusedFunction]
+    async def run_query(  # ruff: ignore[complex-structure, too-many-statements, too-many-branches, too-many-locals]  # pyright: ignore[reportUnusedFunction]
         body: Annotated[
             QueryRequest | CodexQueryRequest | MuseQueryRequest | AgyQueryRequest,
             Field(discriminator="agent"),
@@ -1164,10 +1164,12 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 ):
                     options = build_options(body, settings, cwd, home, tmpdir)
+                    mark = new_turn_mark()
+                    options.env = {**options.env, TURN_MARK_ENV: mark}
                     options_built = True
                     stream = agent_runner.stream(body.prompt, options)
                     async with (
-                        idle_guard(settings.turn_idle_seconds, kill_cwd=str(cwd)),
+                        idle_guard(settings.turn_idle_seconds, kill_mark=mark),
                         aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
                     ):
                         return await collect_result(
