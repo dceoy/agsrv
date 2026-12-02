@@ -125,7 +125,7 @@ def check_sandbox_request(
     check_sandbox_opt_out(settings, sandbox=requested)
     if not requested:
         return
-    mode = permission_mode or settings.permission_mode
+    mode = permission_mode or settings.claude_permission_mode
     if mode in EGRESS_EXPANDING_MODES:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
@@ -196,7 +196,7 @@ def check_permission_mode(settings: Settings, requested: str | None) -> str:
     Raises:
         HTTPException: 403 if bypassPermissions is not allowed.
     """
-    mode = requested or settings.permission_mode
+    mode = requested or settings.claude_permission_mode
     if mode == "bypassPermissions":
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,

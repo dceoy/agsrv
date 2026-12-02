@@ -44,6 +44,12 @@ No authentication.
 }
 ```
 
+`default_model`, `default_permission_mode`, `default_allowed_tools`,
+`max_concurrency`, and `sandbox_allowed_domains` report the Claude backend
+settings (`AGSRV_CLAUDE_MODEL`, `AGSRV_CLAUDE_PERMISSION_MODE`,
+`AGSRV_CLAUDE_ALLOWED_TOOLS`, `AGSRV_CLAUDE_MAX_CONCURRENCY`, and
+`AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
+
 ## `POST /v1/query`
 
 Claude request (`agent` and `prompt` are required):
@@ -81,7 +87,7 @@ Claude request (`agent` and `prompt` are required):
 - `allowed_tools`: an auto-approve list, not a restriction. It names tools the
   run may use without a permission decision; it does not remove other tools,
   and file edits are still approved under `acceptEdits`. When omitted, the
-  server default (`AGSRV_ALLOWED_TOOLS`) applies — a default, not a ceiling.
+  server default (`AGSRV_CLAUDE_ALLOWED_TOOLS`) applies — a default, not a ceiling.
 - `permission_mode`: `default`, `acceptEdits`, `plan`, `bypassPermissions`
   (always rejected with 403), `dontAsk`, `auto`.
 - `max_turns`: 1–1000. `timeout_seconds` must be > 0;

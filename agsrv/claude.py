@@ -223,11 +223,11 @@ def build_options(
     """
     kwargs: dict[str, Any] = {
         "cwd": str(cwd),
-        "permission_mode": request.permission_mode or settings.permission_mode,
+        "permission_mode": request.permission_mode or settings.claude_permission_mode,
         "allowed_tools": (
             request.allowed_tools
             if request.allowed_tools is not None
-            else list(settings.allowed_tools)
+            else list(settings.claude_allowed_tools)
         ),
         # Stateless and hermetic runs: the CLI must not persist a resumable
         # session transcript, and host/project settings (hooks, MCP servers,
@@ -240,7 +240,7 @@ def build_options(
     }
     if tmpdir is not None:
         kwargs["env"]["TMPDIR"] = str(tmpdir)
-    model = request.model or settings.default_model
+    model = request.model or settings.claude_model
     optional: dict[str, Any] = {
         "model": model,
         "max_turns": request.max_turns,

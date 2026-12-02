@@ -57,7 +57,7 @@ it) as the key instead.
    `AGSRV_API_KEY` and `ANTHROPIC_API_KEY` from its own environment — the
    API key is effectively a shell as this user (see the README security
    model). The concurrency limit is per process: running uvicorn with
-   `--workers N` multiplies `AGSRV_MAX_CONCURRENCY` by N. The durable job
+   `--workers N` multiplies `AGSRV_CLAUDE_MAX_CONCURRENCY` by N. The durable job
    queue currently requires **exactly one worker** for a database. Store
    `AGSRV_JOBS_DB_PATH` on persistent storage with restricted permissions.
 
@@ -107,7 +107,7 @@ Claude runs use the fail-closed CLI Bash sandbox by default. Explicit
 
 Before deployment, run an acceptance probe with the default (sandboxed) run:
 
-1. Verify `AGSRV_SANDBOX_ALLOWED_DOMAINS` permits only required hosts.
+1. Verify `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS` permits only required hosts.
 2. Run a request without a `sandbox` field: `echo ok` succeeds; writes
    outside the working directory and the sandbox cache are denied; secret
    directories such as `~/.ssh` are unreadable; `env` shows no

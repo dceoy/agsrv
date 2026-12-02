@@ -269,7 +269,7 @@ async def test_cancelled_probe_releases_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cancellation retains capacity until cleanup completes."""
-    app = main.create_app(Settings(workspace_root=tmp_path, max_concurrency=1))
+    app = main.create_app(Settings(workspace_root=tmp_path, claude_max_concurrency=1))
     started = asyncio.Event()
     cleanup = asyncio.Event()
 
@@ -299,7 +299,7 @@ async def test_cancelled_probe_releases_slot(
 @pytest.mark.asyncio
 async def test_probe_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A timed out probe reports unavailable and releases its slot."""
-    app = main.create_app(Settings(workspace_root=tmp_path, max_concurrency=1))
+    app = main.create_app(Settings(workspace_root=tmp_path, claude_max_concurrency=1))
     monkeypatch.setattr(main, "PROBE_TIMEOUT", 0.001)
 
     async def slow(*_args: object) -> bool:
@@ -318,7 +318,7 @@ async def test_concurrent_probe_and_busy_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Concurrent callers share a probe; a busy slot serves the cached value."""
-    app = main.create_app(Settings(workspace_root=tmp_path, max_concurrency=1))
+    app = main.create_app(Settings(workspace_root=tmp_path, claude_max_concurrency=1))
     started = asyncio.Event()
     release = asyncio.Event()
     calls = 0
@@ -354,7 +354,7 @@ def test_agents_listing_never_429_when_busy(
 ) -> None:
     """GET /v1/agents returns the cached healthy value while the slot is busy."""
     settings = replace(
-        Settings(workspace_root=tmp_path, max_concurrency=1),
+        Settings(workspace_root=tmp_path, claude_max_concurrency=1),
         api_key="secret",
         jobs_db_path=tmp_path / "jobs.db",
     )
@@ -376,7 +376,7 @@ def test_cached_unhealthy_query_returns_503_before_slot(
 ) -> None:
     """Fresh unhealthy cache gives 503 even when the slot is busy (no 429)."""
     settings = replace(
-        Settings(workspace_root=tmp_path, max_concurrency=1),
+        Settings(workspace_root=tmp_path, claude_max_concurrency=1),
         api_key="secret",
         jobs_db_path=tmp_path / "jobs.db",
     )

@@ -172,7 +172,8 @@ async def test_disconnect_quota_request(
     """Disconnect cancels either workspace waiting or an active usage stream."""
     runner = CleanupRunner()
     app = create_app(
-        Settings(api_key="key", workspace_root=tmp_path, max_concurrency=1), runner
+        Settings(api_key="key", workspace_root=tmp_path, claude_max_concurrency=1),
+        runner,
     )
     original_prepare = main._prepare  # pyright: ignore[reportPrivateUsage]
 
@@ -242,7 +243,9 @@ async def test_cancellation_during_watcher_cleanup(
 ) -> None:
     """Caller cancellation during watcher cleanup propagates and releases capacity."""
     runner = FakeRunner(delay=0.05)
-    app = create_app(Settings(workspace_root=tmp_path, max_concurrency=1), runner)
+    app = create_app(
+        Settings(workspace_root=tmp_path, claude_max_concurrency=1), runner
+    )
     original_prepare = main._prepare  # pyright: ignore[reportPrivateUsage]
     cleanup_started = asyncio.Event()
 
