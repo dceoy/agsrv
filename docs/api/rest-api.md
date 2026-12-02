@@ -74,9 +74,10 @@ Claude request (`agent` and `prompt` are required):
 - `include_messages`: when `false`, the response omits the transcript (`messages`
   is `[]`); intended for result-only clients.
 - `sandbox`: defaults to `true`, running Bash inside the fail-closed CLI
-  sandbox. Only explicit `false` opts out for host-control operations. Never
-  retry a failed sandboxed run with `sandbox: false`. Requests are rejected
-  with 403 if the effective permission mode (request value, else the server
+  sandbox. Only explicit `false` opts out for host-control operations, and only
+  when the server sets `AGSRV_ALLOW_UNSANDBOXED=true`; otherwise `false` is
+  rejected with 403. Never retry a failed sandboxed run with `sandbox: false`.
+  Requests are rejected with 403 if the effective permission mode (request value, else the server
   default) is `auto` or `bypassPermissions` (incompatible with the sandbox's
   egress allow-list), or if the resolved `cwd` overlaps the shared cache: it is
   `~/.cache`, an ancestor of it (such as the service home directory), or inside
@@ -212,10 +213,11 @@ that turn's `muse serve` host is spawned with `--disable-sandbox` and the
 sandbox availability check is skipped for that turn. Omitting the field or
 sending `true` keeps the sandboxed posture and the fail-closed availability
 check. `false` (or any value Pydantic's boolean parsing accepts as false, such
-as `"false"`, `"0"`, `"no"`, `"off"` or `0`) opts out for that turn; other
-non-boolean values, including `null` and strings such as `"maybe"`, are
-rejected with 422. The opt-out is per request; there is no server-wide
-setting or separate control endpoint, and the health probe and
+as `"false"`, `"0"`, `"no"`, `"off"` or `0`) opts out for that turn when the
+server sets `AGSRV_ALLOW_UNSANDBOXED=true`, and is rejected with 403 otherwise
+(the default); other non-boolean values, including `null` and strings such as
+`"maybe"`, are rejected with 422. The opt-out is per request; there is no
+separate control endpoint, and the health probe and
 `GET /v1/agents/muse/rate-limits` always use the sandboxed posture. The
 effective value is recorded as `backend.sandbox` in the response. Sessions are
 memory-only; if `client.durability` is not ephemeral the backend fails closed
