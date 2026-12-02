@@ -178,6 +178,11 @@ workspace and ordinary CLI bookkeeping under <code>~/.claude</code>.</p>
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">  </span><span class="nt">"sandbox_allowed_domains"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"api.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"codeload.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"uploads.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"raw.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"objects.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"release-assets.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"pypi.org"</span><span class="p">,</span><span class="w"> </span><span class="s2">"files.pythonhosted.org"</span><span class="p">,</span><span class="w"> </span><span class="s2">"registry.npmjs.org"</span><span class="p">]</span>
 <a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="p">}</span>
 </code></pre></div>
+<p><code>default_model</code>, <code>default_permission_mode</code>, <code>default_allowed_tools</code>,
+<code>max_concurrency</code>, and <code>sandbox_allowed_domains</code> report the Claude backend
+settings (<code>AGSRV_CLAUDE_MODEL</code>, <code>AGSRV_CLAUDE_PERMISSION_MODE</code>,
+<code>AGSRV_CLAUDE_ALLOWED_TOOLS</code>, <code>AGSRV_CLAUDE_MAX_CONCURRENCY</code>, and
+<code>AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS</code>).</p>
 <h2 id="post-v1query"><code>POST /v1/query</code><a class="headerlink" href="#post-v1query" title="Permanent link">&para;</a></h2>
 <p>Claude request (<code>agent</code> and <code>prompt</code> are required):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span>
@@ -212,7 +217,7 @@ workspace and ordinary CLI bookkeeping under <code>~/.claude</code>.</p>
 <li><code>allowed_tools</code>: an auto-approve list, not a restriction. It names tools the
   run may use without a permission decision; it does not remove other tools,
   and file edits are still approved under <code>acceptEdits</code>. When omitted, the
-  server default (<code>AGSRV_ALLOWED_TOOLS</code>) applies — a default, not a ceiling.</li>
+  server default (<code>AGSRV_CLAUDE_ALLOWED_TOOLS</code>) applies — a default, not a ceiling.</li>
 <li><code>permission_mode</code>: <code>default</code>, <code>acceptEdits</code>, <code>plan</code>, <code>bypassPermissions</code>
   (always rejected with 403), <code>dontAsk</code>, <code>auto</code>.</li>
 <li><code>max_turns</code>: 1–1000. <code>timeout_seconds</code> must be &gt; 0;

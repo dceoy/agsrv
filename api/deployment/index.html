@@ -169,7 +169,7 @@ it) as the key instead.</p>
    <code>AGSRV_API_KEY</code> and <code>ANTHROPIC_API_KEY</code> from its own environment — the
    API key is effectively a shell as this user (see the README security
    model). The concurrency limit is per process: running uvicorn with
-   <code>--workers N</code> multiplies <code>AGSRV_MAX_CONCURRENCY</code> by N. The durable job
+   <code>--workers N</code> multiplies <code>AGSRV_CLAUDE_MAX_CONCURRENCY</code> by N. The durable job
    queue currently requires <strong>exactly one worker</strong> for a database. Store
    <code>AGSRV_JOBS_DB_PATH</code> on persistent storage with restricted permissions.</p>
 </li>
@@ -216,7 +216,7 @@ it) as the key instead.</p>
 </ul>
 <p>Before deployment, run an acceptance probe with the default (sandboxed) run:</p>
 <ol>
-<li>Verify <code>AGSRV_SANDBOX_ALLOWED_DOMAINS</code> permits only required hosts.</li>
+<li>Verify <code>AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS</code> permits only required hosts.</li>
 <li>Run a request without a <code>sandbox</code> field: <code>echo ok</code> succeeds; writes
    outside the working directory and the sandbox cache are denied; secret
    directories such as <code>~/.ssh</code> are unreadable; <code>env</code> shows no
