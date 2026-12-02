@@ -204,9 +204,10 @@ settings (<code>AGSRV_CLAUDE_MODEL</code>, <code>AGSRV_CLAUDE_PERMISSION_MODE</c
 <li><code>include_messages</code>: when <code>false</code>, the response omits the transcript (<code>messages</code>
   is <code>[]</code>); intended for result-only clients.</li>
 <li><code>sandbox</code>: defaults to <code>true</code>, running Bash inside the fail-closed CLI
-  sandbox. Only explicit <code>false</code> opts out for host-control operations. Never
-  retry a failed sandboxed run with <code>sandbox: false</code>. Requests are rejected
-  with 403 if the effective permission mode (request value, else the server
+  sandbox. Only explicit <code>false</code> opts out for host-control operations, and only
+  when the server sets <code>AGSRV_ALLOW_UNSANDBOXED=true</code>; otherwise <code>false</code> is
+  rejected with 403. Never retry a failed sandboxed run with <code>sandbox: false</code>.
+  Requests are rejected with 403 if the effective permission mode (request value, else the server
   default) is <code>auto</code> or <code>bypassPermissions</code> (incompatible with the sandbox's
   egress allow-list), or if the resolved <code>cwd</code> overlaps the shared cache: it is
   <code>~/.cache</code>, an ancestor of it (such as the service home directory), or inside
@@ -327,10 +328,11 @@ that turn's <code>muse serve</code> host is spawned with <code>--disable-sandbox
 sandbox availability check is skipped for that turn. Omitting the field or
 sending <code>true</code> keeps the sandboxed posture and the fail-closed availability
 check. <code>false</code> (or any value Pydantic's boolean parsing accepts as false, such
-as <code>"false"</code>, <code>"0"</code>, <code>"no"</code>, <code>"off"</code> or <code>0</code>) opts out for that turn; other
-non-boolean values, including <code>null</code> and strings such as <code>"maybe"</code>, are
-rejected with 422. The opt-out is per request; there is no server-wide
-setting or separate control endpoint, and the health probe and
+as <code>"false"</code>, <code>"0"</code>, <code>"no"</code>, <code>"off"</code> or <code>0</code>) opts out for that turn when the
+server sets <code>AGSRV_ALLOW_UNSANDBOXED=true</code>, and is rejected with 403 otherwise
+(the default); other non-boolean values, including <code>null</code> and strings such as
+<code>"maybe"</code>, are rejected with 422. The opt-out is per request; there is no
+separate control endpoint, and the health probe and
 <code>GET /v1/agents/muse/rate-limits</code> always use the sandboxed posture. The
 effective value is recorded as <code>backend.sandbox</code> in the response. Sessions are
 memory-only; if <code>client.durability</code> is not ephemeral the backend fails closed
