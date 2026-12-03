@@ -564,6 +564,25 @@ async def _drain(stream: asyncio.StreamReader) -> None:
             pass
 
 
+async def _reap(process: asyncio.subprocess.Process) -> None:
+    """Reap a SIGKILLed leader without depending on stdout reaching EOF.
+
+    asyncio's ``wait()`` also waits for the stdout pipe to close, so a
+    descendant in another process group that inherited it could keep the wait
+    pending long after the leader died. After a short grace the local pipe
+    transport is closed, which completes the wait with the leader's status.
+    """
+    try:
+        await asyncio.wait_for(asyncio.shield(process.wait()), TERMINATE_GRACE_SECONDS)
+    except TimeoutError:
+        transport = cast(
+            "asyncio.BaseTransport",
+            process._transport,  # ruff: ignore[private-member-access]  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage, reportUnknownMemberType]
+        )
+        transport.close()
+        await process.wait()
+
+
 async def _terminate(
     process: asyncio.subprocess.Process, *, drain: bool = False
 ) -> None:
@@ -587,7 +606,7 @@ async def _terminate(
                 await asyncio.wait_for(process.wait(), TERMINATE_GRACE_SECONDS)
             except TimeoutError:
                 _signal_group(process, signal.SIGKILL)
-                await process.wait()
+                await _reap(process)
         # Helpers left in the group after the leader exits are killed too.
         _signal_group(process, signal.SIGKILL)
         if drainer is not None:

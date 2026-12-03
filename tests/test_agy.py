@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import pwd
@@ -1653,6 +1654,94 @@ def test_agy_rate_limits_timeout_with_flooding_child_returns_504(
     assert _pid_gone(pid)
     assert not agy._active
     assert client.get(url, headers=HEADERS).status_code == 504
+
+
+def _escaped_holder_usage_binary(tmp_path: Path) -> tuple[str, Path, Path]:
+    """Leader ignoring SIGTERM plus a descendant in another group holding stdout."""
+    pid_file = tmp_path / "usage.pid"
+    holder_file = tmp_path / "holder.pid"
+    holder = (
+        f"import os, time\nopen({str(holder_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(20)\n"
+    )
+    binary = _usage_binary(
+        tmp_path,
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"subprocess.Popen([sys.executable, '-c', {holder!r}],\n"
+        "                 start_new_session=True)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+    )
+    return binary, pid_file, holder_file
+
+
+def _kill_quietly(pid: int | None) -> None:
+    if pid is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_read_usage_cancel_bounded_when_escaped_descendant_holds_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The leader is reaped without waiting for a held-open stdout pipe."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.5)
+    binary, pid_file, holder_file = _escaped_holder_usage_binary(tmp_path)
+    task = asyncio.create_task(agy.read_usage(binary))
+    holder_pid = None
+    try:
+        pid = await _wait_for_pid(pid_file)
+        holder_pid = await _wait_for_pid(holder_file)
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert time.monotonic() - started < 5
+        assert _pid_gone(pid)
+        assert not _pid_gone(holder_pid)
+        assert not agy._active
+    finally:
+        _kill_quietly(holder_pid)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_agy_rate_limits_timeout_with_escaped_descendant_returns_504(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A route timeout answers 504 and frees the slot despite a held pipe."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.5)
+    binary, pid_file, holder_file = _escaped_holder_usage_binary(tmp_path)
+    app = _app(tmp_path, agy_max_concurrency=1)
+    app.state.settings = replace(
+        app.state.settings, agy_bin=binary, max_timeout_seconds=1.0
+    )
+    client = TestClient(app)
+    url = "/v1/agents/agy/rate-limits"
+    try:
+        started = time.monotonic()
+        assert client.get(url, headers=HEADERS).status_code == 504
+        assert time.monotonic() - started < 8
+        holder_pid = _read_pid(holder_file)
+        pid = _read_pid(pid_file)
+        assert holder_pid is not None
+        assert pid is not None
+        assert _pid_gone(pid)
+        assert not _pid_gone(holder_pid)
+        assert not agy._active
+        payload = json.dumps(USAGE_RAW)
+        app.state.settings = replace(
+            app.state.settings,
+            agy_bin=_usage_binary(
+                tmp_path, f"import sys; sys.stdout.write({payload!r})"
+            ),
+        )
+        assert client.get(url, headers=HEADERS).status_code == 200
+    finally:
+        _kill_quietly(_read_pid(holder_file))
 
 
 def test_agy_rate_limits_timeout_reaps_child_and_frees_slot(
