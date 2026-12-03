@@ -125,6 +125,10 @@
               <ul class="nav flex-column">
               </ul>
             </li>
+            <li class="nav-item" data-bs-level="2"><a href="#get-v1agentsagyrate-limits" class="nav-link">GET /v1/agents/agy/rate-limits</a>
+              <ul class="nav flex-column">
+              </ul>
+            </li>
             <li class="nav-item" data-bs-level="2"><a href="#get-v1agentscodexrate-limits" class="nav-link">GET /v1/agents/codex/rate-limits</a>
               <ul class="nav flex-column">
               </ul>
@@ -378,8 +382,7 @@ after <code>session/cancel</code>; an incompatible handshake or a missing login 
 Durable jobs persist the same envelope; their error codes add
 <code>agent_protocol_error</code>, <code>agent_unavailable</code> and <code>model_unsupported</code>. The
 backend is disabled by default (<code>AGSRV_AGY_ENABLED=false</code>) and defaults to two
-active turns across queries and jobs (<code>AGSRV_AGY_MAX_CONCURRENCY=2</code>). There is
-no agy rate-limits route.</p>
+active turns across queries and jobs (<code>AGSRV_AGY_MAX_CONCURRENCY=2</code>).</p>
 <h2 id="get-v1agents"><code>GET /v1/agents</code><a class="headerlink" href="#get-v1agents" title="Permanent link">&para;</a></h2>
 <p>Returns <code>claude</code>, <code>codex</code>, <code>muse</code> and <code>agy</code> objects with <code>enabled</code>, <code>healthy</code>, <code>default_model</code>,
 and <code>supports</code> flags for <code>sandbox</code>, <code>network_access</code>, <code>rate_limits</code>, and
@@ -415,6 +418,17 @@ workspace turn.</p>
 payload. Results are cached for 60 seconds, so repeated polls can return the same
 windows and <code>fetched_at</code> even if account usage changes; the timestamp is the read
 time of the cached observation. If the refresh fails or has no usable windows, <code>available</code> is false. Disabled or unavailable Muse returns 503;
+backend failures return 502 and timeouts return 504.</p>
+<h2 id="get-v1agentsagyrate-limits"><code>GET /v1/agents/agy/rate-limits</code><a class="headerlink" href="#get-v1agentsagyrate-limits" title="Permanent link">&para;</a></h2>
+<p>Runs <code>agy usage --json</code> (agy 1.5.22+) with the service user's real HOME and
+returns the normalized quota groups without a model turn. Each group
+(<code>Gemini Models</code>, <code>Claude and GPT models</code>) carries <code>five_hour</code> and
+<code>seven_day</code> windows with <code>used_percent</code>, <code>remaining_fraction</code>, an ISO 8601
+<code>resets_at</code>, and a <code>disabled</code> flag (the 5-hour window is disabled while its
+weekly window is exhausted), or null when unavailable. <code>raw</code> and <code>backend</code>
+preserve the CLI envelope. Results are cached for 60 seconds. If the CLI
+fails, is older than 1.5.22 (no <code>usage</code> subcommand), or returns no usable
+buckets, <code>available</code> is false. Disabled or unavailable agy returns 503;
 backend failures return 502 and timeouts return 504.</p>
 <h2 id="get-v1agentscodexrate-limits"><code>GET /v1/agents/codex/rate-limits</code><a class="headerlink" href="#get-v1agentscodexrate-limits" title="Permanent link">&para;</a></h2>
 <p>Returns <code>plan</code>, <code>primary</code> and <code>secondary</code> windows (<code>used_percent</code> and
