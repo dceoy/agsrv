@@ -996,7 +996,7 @@ async def test_usage_concurrent_polls_share_refresh(
         _ = args
         started.set()
         await release.wait()
-        return {"usage": {}}
+        return {"usage": {"window": {"usedPercent": 30, "resetsAtMs": 1}}}
 
     host.request = AsyncMock(side_effect=refresh)
     monkeypatch.setattr(muse.MuseClient, "spawn", AsyncMock(return_value=host))
@@ -1123,13 +1123,72 @@ async def test_muse_sandbox_and_usage_read(monkeypatch: pytest.MonkeyPatch) -> N
         await muse.read_usage(None, lambda: None)
     client.initialize_result = {"sandboxAvailability": "available"}
     assert await muse.read_usage(None, lambda: None) == {"usage": {}}
-    client.request.assert_awaited_once_with("usage/refresh")
+    assert [c.args for c in client.request.await_args_list] == [
+        ("usage/refresh",),
+        ("usage/read",),
+    ]
     spawn = cast("AsyncMock", muse.MuseClient.spawn)
     assert spawn.call_args.args[0].capabilities == {"experimentalApi": True}
     client.request.side_effect = RuntimeError("refresh failed")
     assert await muse.read_usage(None, lambda: None) == {}
     spawn.side_effect = OSError("spawn failed")
     assert await muse.read_usage(None, lambda: None) == {}
+
+
+def _usage_host(responses: dict[str, object]) -> MagicMock:
+    host = MagicMock()
+    host.durability = SimpleNamespace(kind="ephemeral")
+    host.initialize_result = {"sandboxAvailability": "available"}
+    host.close = AsyncMock()
+
+    async def request(method: str) -> dict[str, object]:
+        await asyncio.sleep(0)
+        value = responses[method]
+        if isinstance(value, Exception):
+            raise value
+        return cast("dict[str, object]", value)
+
+    host.request = AsyncMock(side_effect=request)
+    return host
+
+
+_OBSERVED = {"usage": {"window": {"usedPercent": 7, "resetsAtMs": 1_800_000_000_000}}}
+_BARE = {"subscriptionActive": True, "tierName": "Muse Code Everyday Usage"}
+
+
+def test_usage_read_fallback_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refresh without usage falls back to usage/read; both empty stays closed."""
+    monkeypatch.setattr(muse, "probe", AsyncMock(return_value=True))
+    url, headers = "/v1/agents/muse/rate-limits", {"Authorization": "Bearer key"}
+    for read, available in ((_OBSERVED, True), (_BARE, False)):
+        host = _usage_host({"usage/refresh": _BARE, "usage/read": read})
+        monkeypatch.setattr(muse.MuseClient, "spawn", AsyncMock(return_value=host))
+        app = create_app(
+            Settings(api_key="key", workspace_root=tmp_path, muse_enabled=True)
+        )
+        body = TestClient(app).get(url, headers=headers).json()
+        assert body["available"] is available
+        assert body["raw"] == read
+        assert [c.args for c in host.request.await_args_list] == [
+            ("usage/refresh",),
+            ("usage/read",),
+        ]
+        if available:
+            assert body["five_hour"]["used_percent"] == 7
+
+
+@pytest.mark.asyncio
+async def test_read_usage_fallback_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refresh with usage skips the read; a failing read keeps the refresh payload."""
+    host = _usage_host({"usage/refresh": _OBSERVED, "usage/read": RuntimeError("x")})
+    monkeypatch.setattr(muse.MuseClient, "spawn", AsyncMock(return_value=host))
+    assert await muse.read_usage(None, lambda: None) == _OBSERVED
+    host.request.assert_awaited_once_with("usage/refresh")
+    host = _usage_host({"usage/refresh": _BARE, "usage/read": RuntimeError("x")})
+    monkeypatch.setattr(muse.MuseClient, "spawn", AsyncMock(return_value=host))
+    assert await muse.read_usage(None, lambda: None) == _BARE
 
 
 @pytest.mark.asyncio
