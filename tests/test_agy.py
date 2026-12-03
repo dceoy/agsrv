@@ -1603,13 +1603,65 @@ async def test_read_usage_cancel_reaps_child(tmp_path: Path) -> None:
     assert not agy._active
 
 
+def _flooding_usage_binary(tmp_path: Path) -> tuple[str, Path]:
+    pid_file = tmp_path / "usage.pid"
+    binary = _usage_binary(
+        tmp_path,
+        "import os, signal, sys\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "chunk = b'x' * 65536\n"
+        "while True:\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+        "    sys.stdout.buffer.flush()\n",
+    )
+    return binary, pid_file
+
+
+@pytest.mark.asyncio
+async def test_read_usage_cancel_drains_flooding_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child flooding stdout is still reaped promptly after cancellation."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.5)
+    binary, pid_file = _flooding_usage_binary(tmp_path)
+    task = asyncio.create_task(agy.read_usage(binary))
+    pid = await _wait_for_pid(pid_file)
+    await asyncio.sleep(0.3)  # let the pipe fill past the reader's limit
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    assert _pid_gone(pid)
+    assert not agy._active
+
+
+def test_agy_rate_limits_timeout_with_flooding_child_returns_504(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A route timeout over a stdout-flooding child still answers 504."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.5)
+    binary, pid_file = _flooding_usage_binary(tmp_path)
+    app = _app(tmp_path, agy_max_concurrency=1)
+    app.state.settings = replace(
+        app.state.settings, agy_bin=binary, max_timeout_seconds=1.0
+    )
+    client = TestClient(app)
+    url = "/v1/agents/agy/rate-limits"
+    assert client.get(url, headers=HEADERS).status_code == 504
+    pid = _read_pid(pid_file)
+    assert pid is not None
+    assert _pid_gone(pid)
+    assert not agy._active
+    assert client.get(url, headers=HEADERS).status_code == 504
+
+
 def test_agy_rate_limits_timeout_reaps_child_and_frees_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A route timeout kills the real usage child and the slot is reusable."""
     monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
     binary, pid_file = _sleeping_usage_binary(tmp_path)
-    app = _app(tmp_path)
+    app = _app(tmp_path, agy_max_concurrency=1)
     app.state.settings = replace(
         app.state.settings, agy_bin=binary, max_timeout_seconds=1.0
     )

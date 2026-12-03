@@ -62,6 +62,7 @@ LOG_FILE_NAME = "agy-acp.log"
 SANDBOX_ARG = "--sandbox"
 TRANSPORT = "acp-stdio"
 STDOUT_LIMIT = 16 * 1024 * 1024
+DRAIN_CHUNK_BYTES = 64 * 1024
 CANCEL_GRACE_SECONDS = 5.0
 CLOSE_TIMEOUT_SECONDS = 2.0
 TERMINATE_GRACE_SECONDS = 2.0
@@ -556,8 +557,27 @@ def _signal_group(process: asyncio.subprocess.Process, sig: signal.Signals) -> N
         os.killpg(process.pid, sig)
 
 
-async def _terminate(process: asyncio.subprocess.Process) -> None:
-    """Stop the child's process group, escalate if needed, and reap it."""
+async def _drain(stream: asyncio.StreamReader) -> None:
+    """Discard output until EOF so a dying child never blocks on a full pipe."""
+    with contextlib.suppress(Exception):
+        while await stream.read(DRAIN_CHUNK_BYTES):
+            pass
+
+
+async def _terminate(
+    process: asyncio.subprocess.Process, *, drain: bool = False
+) -> None:
+    """Stop the child's process group, escalate if needed, and reap it.
+
+    With ``drain`` the child's stdout keeps being consumed until EOF, because
+    asyncio's ``wait()`` only completes once the pipe is closed and a stopped
+    reader would leave a still-writing child (and its pipe) pending forever.
+    """
+    drainer = (
+        asyncio.create_task(_drain(process.stdout))
+        if drain and process.stdout is not None
+        else None
+    )
     try:
         if process.stdin is not None:
             process.stdin.close()
@@ -570,7 +590,13 @@ async def _terminate(process: asyncio.subprocess.Process) -> None:
                 await process.wait()
         # Helpers left in the group after the leader exits are killed too.
         _signal_group(process, signal.SIGKILL)
+        if drainer is not None:
+            # A helper that escaped the group could hold the pipe open.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(drainer, TERMINATE_GRACE_SECONDS)
     finally:
+        if drainer is not None:
+            drainer.cancel()
         _active.discard(process)
 
 
@@ -954,7 +980,7 @@ async def read_usage(binary: str) -> dict[str, Any]:
     except BaseException:
         # Cancelled (route deadline) or failed: stop and reap the whole
         # group while it is still tracked, so no orphan outlives its slot.
-        await _shielded(_terminate(process))
+        await _shielded(_terminate(process, drain=True))
         raise
     finally:
         _active.discard(process)
