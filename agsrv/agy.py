@@ -68,6 +68,9 @@ USAGE_STDOUT_MAX_BYTES = 1024 * 1024
 CANCEL_GRACE_SECONDS = 5.0
 CLOSE_TIMEOUT_SECONDS = 2.0
 TERMINATE_GRACE_SECONDS = 2.0
+# One grace for a spawn to finish acquiring its child plus the three of _terminate.
+RECLAIM_BOUND_FACTOR = 4
+_REAPER_TASK = "agy-reaper"
 AUTH_REQUIRED_CODE = -32000
 METHOD_NOT_FOUND_CODE = -32601
 SUCCESS_STOP_REASON = "end_turn"
@@ -94,6 +97,7 @@ _USAGE_KEYS = {
 
 _active: set[asyncio.subprocess.Process] = set()
 _reapers: dict[asyncio.subprocess.Process, asyncio.Task[None]] = {}
+_reclaims: set[asyncio.Task[None]] = set()
 last_agent_version: str | None = None
 
 
@@ -584,37 +588,26 @@ def _close_stdout(process: asyncio.subprocess.Process) -> None:
         pipe.close()
 
 
+def _unregister(process: asyncio.subprocess.Process) -> None:
+    """Drop a process's tracking exactly once, when its owner task ends."""
+    _reapers.pop(process, None)
+    _active.discard(process)
+
+
 async def _reap_eventually(process: asyncio.subprocess.Process) -> None:
     """Own a leader that outlived the request-side deadline until it is reaped."""
     try:
         await process.wait()
     finally:
-        _active.discard(process)
-        _reapers.pop(process, None)
+        _unregister(process)
 
 
-async def _terminate(
-    process: asyncio.subprocess.Process, *, drain: bool = False
-) -> None:
-    """Stop the child's process group, escalate if needed, and reap it.
+async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) -> None:
+    """Run the bounded stop sequence; hand an unreapable leader to a reaper.
 
-    With ``drain`` the child's stdout keeps being consumed until EOF, because
-    asyncio's ``wait()`` only completes once the pipe is closed and a stopped
-    reader would leave a still-writing child (and its pipe) pending forever.
-
-    The local stdout transport is always closed. Each of the three waits
-    (SIGTERM, drain, final leader wait) is bounded by
-    ``TERMINATE_GRACE_SECONDS``, so the call returns within three graces. A
-    leader still unreaped then is handed to a background task that keeps it
-    in ``_active`` until it exits.
+    Registered in ``_reapers`` by ``_terminate`` before its first await, so it
+    is the single owner of the process for every overlapping caller.
     """
-    reaper = _reapers.get(process)
-    if reaper is not None:
-        # Already handed off: make sure it is killed, wait briefly, keep tracking.
-        _signal_group(process, signal.SIGKILL)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(reaper), TERMINATE_GRACE_SECONDS)
-        return
     drainer = (
         asyncio.create_task(_drain(process.stdout))
         if drain and process.stdout is not None
@@ -639,13 +632,45 @@ async def _terminate(
             await asyncio.wait_for(process.wait(), TERMINATE_GRACE_SECONDS)
         except TimeoutError:
             handed_off = True
-            _reapers[process] = asyncio.create_task(_reap_eventually(process))
+            # Swap owners without an await in between: the registry never
+            # lacks an owner and never holds two.
+            _reapers[process] = asyncio.create_task(
+                _reap_eventually(process), name=_REAPER_TASK
+            )
     finally:
         if drainer is not None:
             drainer.cancel()
         _close_stdout(process)
         if not handed_off:
-            _active.discard(process)
+            _unregister(process)
+
+
+async def _terminate(
+    process: asyncio.subprocess.Process, *, drain: bool = False
+) -> None:
+    """Stop the child's process group, escalate if needed, and reap it.
+
+    With ``drain`` the child's stdout keeps being consumed until EOF, because
+    asyncio's ``wait()`` only completes once the pipe is closed and a stopped
+    reader would leave a still-writing child (and its pipe) pending forever.
+
+    One owner task per process runs the cleanup and is registered in
+    ``_reapers`` synchronously, before any await, so overlapping callers
+    (request cleanup, shutdown, another ``_terminate``) share it instead of
+    starting a second one. The local stdout transport is always closed. Each
+    of the owner's three waits (SIGTERM, drain, final leader wait) is bounded
+    by ``TERMINATE_GRACE_SECONDS``, so every caller returns within three
+    graces. A leader still unreaped then is handed to a background reaper
+    that keeps it in ``_active`` until it exits.
+    """
+    owner = _reapers.get(process)
+    if owner is None:
+        owner = asyncio.create_task(_cleanup_owner(process, drain=drain))
+        _reapers[process] = owner
+    # The cleanup owner is self-bounded; only the long-lived reaper needs a cap.
+    bound = TERMINATE_GRACE_SECONDS if owner.get_name() == _REAPER_TASK else None
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(owner), bound)
 
 
 async def _shielded(operation: Coroutine[Any, Any, None]) -> None:
@@ -1009,6 +1034,34 @@ async def _read_capped(stream: asyncio.StreamReader) -> bytes | None:
     return bytes(buffer)
 
 
+async def _spawn_usage(binary: str) -> asyncio.subprocess.Process:
+    """Start ``agy usage`` and track it with no await between start and track.
+
+    Returns:
+        The tracked child process.
+    """
+    process = await asyncio.create_subprocess_exec(
+        binary,
+        USAGE_SUBCOMMAND,
+        "--json",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=child_env(None),
+        start_new_session=True,
+    )
+    _active.add(process)
+    return process
+
+
+async def _reclaim(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    """Take over a spawn whose request was cancelled and stop its child."""
+    try:
+        process = await spawn
+    except Exception:  # ruff: ignore[blind-except]  # no child was started
+        return
+    await _terminate(process, drain=True)
+
+
 async def read_usage(binary: str) -> dict[str, Any]:
     """Run ``agy usage --json`` once and return its parsed envelope.
 
@@ -1023,20 +1076,26 @@ async def read_usage(binary: str) -> dict[str, Any]:
     Returns:
         The parsed envelope, or an empty dict on spawn failure, a
         non-zero exit, or unparseable output.
+
+    Raises:
+        asyncio.CancelledError: If the caller was cancelled meanwhile.
     """
+    spawn = asyncio.create_task(_spawn_usage(binary))
     try:
-        process = await asyncio.create_subprocess_exec(
-            binary,
-            USAGE_SUBCOMMAND,
-            "--json",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=child_env(None),
-            start_new_session=True,
+        process = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        # Cancelled mid-spawn (route deadline): the spawn task keeps running
+        # and a tracked reclaimer finishes acquiring the child and runs the
+        # same bounded group cleanup, so it is never left untracked.
+        reclaim = asyncio.create_task(_reclaim(spawn))
+        _reclaims.add(reclaim)
+        reclaim.add_done_callback(_reclaims.discard)
+        await asyncio.wait(
+            {reclaim}, timeout=RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
         )
+        raise
     except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
         return {}
-    _active.add(process)
     stdout: bytes | None
     try:
         stdout = await _read_capped(cast("asyncio.StreamReader", process.stdout))
@@ -1056,12 +1115,17 @@ async def read_usage(binary: str) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else {}
 
 
 async def shutdown() -> None:
     """Stop and reap any active agy children for app shutdown."""
+    for reclaim in list(_reclaims):
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                asyncio.shield(reclaim), RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
+            )
     for process in list(_active):
         await _shielded(_terminate(process))

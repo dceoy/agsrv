@@ -1991,3 +1991,161 @@ async def test_read_usage_parses_json_split_into_many_chunks(tmp_path: Path) -> 
         "    time.sleep(0.001)\n",
     )
     assert await agy.read_usage(binary) == USAGE_RAW
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_request_cleanup_shares_single_reaper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown overlapping request cleanup's first grace joins its one owner."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    created: list[object] = []
+    real_reaper = agy._reap_eventually
+
+    async def counting(proc: asyncio.subprocess.Process) -> None:
+        created.append(proc)
+        await real_reaper(proc)
+
+    monkeypatch.setattr(agy, "_reap_eventually", counting)
+    agy._active.add(process)
+    request = asyncio.create_task(agy._shielded(agy._terminate(process, drain=True)))
+    try:
+        await asyncio.sleep(0.05)  # request cleanup is inside its first grace
+        assert not request.done()
+        await asyncio.wait_for(agy.shutdown(), 10)
+        await asyncio.wait_for(request, 10)
+        assert len(created) == 1
+        assert process in agy._active
+        reaper = agy._reapers[process]
+        assert not reaper.done()
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+    await asyncio.wait_for(reaper, 10)
+    assert len(created) == 1
+    assert not agy._active
+    assert not agy._reapers
+
+
+def _slow_spawn(
+    monkeypatch: pytest.MonkeyPatch, *, fail: bool = False
+) -> tuple[asyncio.Event, list[int]]:
+    """Patch exec so the child starts but the handoff to the caller is delayed."""
+    release = asyncio.Event()
+    pids: list[int] = []
+    real = asyncio.create_subprocess_exec
+
+    async def slow(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        process = await real(*args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        pids.append(process.pid)
+        await release.wait()  # pipe setup still unfinished
+        if fail:
+            process.kill()
+            await process.wait()
+            msg = "spawn failed"
+            raise OSError(msg)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow)
+    return release, pids
+
+
+@pytest.mark.asyncio
+async def test_read_usage_cancel_at_spawn_handoff_reaps_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling mid-spawn still tracks, terminates, and reaps the child."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    task = asyncio.create_task(agy.read_usage(binary))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        release.set()
+        started = time.monotonic()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert time.monotonic() - started < 4 * 0.3 + 1.5
+        assert _pid_gone(pids[0])
+        assert not agy._active
+        assert not agy._reapers
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_reclaimed_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown covers a child whose spawn finishes after the request is gone."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    task = asyncio.create_task(agy.read_usage(binary))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert agy._reclaims
+        stopping = asyncio.create_task(agy.shutdown())
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.wait_for(stopping, 10)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert _pid_gone(pids[0])
+        assert not agy._active
+        assert not agy._reclaims
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_read_usage_cancel_with_failed_spawn_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spawn that fails after the request was cancelled owns no child."""
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch, fail=True)
+    task = asyncio.create_task(agy.read_usage(binary))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not agy._active
+        assert not agy._reclaims
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+
+
+@pytest.mark.asyncio
+async def test_read_usage_absurdly_deep_json_fails_closed(tmp_path: Path) -> None:
+    """Parser recursion exhaustion is unavailable, not an unhandled error."""
+    binary = _usage_binary(tmp_path, "import sys; sys.stdout.write('[' * 200000)")
+    assert await agy.read_usage(binary) == {}
+
+
+def test_agy_rate_limits_unserializable_envelope_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deeply nested envelope never yields (or caches) an HTTP 500."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    nested = "[" * 300 + "]" * 300
+    binary = _usage_binary(
+        tmp_path,
+        f"import sys; sys.stdout.write('{{\"deep\": {nested}}}')",
+    )
+    app = _app(tmp_path)
+    app.state.settings = replace(app.state.settings, agy_bin=binary)
+    client = TestClient(app, raise_server_exceptions=False)
+    url = "/v1/agents/agy/rate-limits"
+    first = client.get(url, headers=HEADERS)
+    assert first.status_code == 200
+    assert first.json()["available"] is False
+    second = client.get(url, headers=HEADERS)
+    assert second.status_code == 200
+    assert second.json() == first.json()

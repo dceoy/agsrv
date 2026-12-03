@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, TypeVar, cast
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agsrv import agy, claude, codex, muse
@@ -63,6 +63,7 @@ PROBE_TIMEOUT = 10.0
 MUSE_PROBE_TIMEOUT = 10.0
 AGY_PROBE_TTL = 30.0
 AGY_USAGE_TTL = 60.0
+_USAGE_RESPONSE: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 # Keep detached Codex cleanup alive if the request task is cancelled.
 _pump_tasks: set[asyncio.Task[Any]] = set()
@@ -1114,10 +1115,15 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                                 "agy is disabled or unavailable",
                             )
                         raw = await agy.read_usage(settings.agy_bin)
-                        app.state.agy_usage = {
-                            **agy.parse_usage(raw),
-                            "backend": raw,
-                        }
+                        usage = {**agy.parse_usage(raw), "backend": raw}
+                        try:
+                            # Same serializer the framework applies to the
+                            # response: never cache what it cannot encode.
+                            _USAGE_RESPONSE.dump_python(usage, mode="json")
+                        except Exception:  # ruff: ignore[blind-except]  # fail closed
+                            empty: dict[str, Any] = {}
+                            usage = {**agy.parse_usage(empty), "backend": empty}
+                        app.state.agy_usage = usage
                         app.state.agy_usage_expires = time.monotonic() + AGY_USAGE_TTL
                         return cast("dict[str, Any]", app.state.agy_usage)
         except TimeoutError as exc:
