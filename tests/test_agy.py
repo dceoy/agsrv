@@ -13,6 +13,7 @@ import signal
 import sys
 import threading
 import time
+from collections import UserDict
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -2699,3 +2700,195 @@ async def test_read_usage_ordinary_exit_without_helpers_skips_cleanup(
     assert await agy.read_usage(_ok_binary(tmp_path)) == USAGE_RAW
     terminate.assert_not_called()
     assert not agy._active
+
+
+class _CancelOnRegister(UserDict[Any, Any]):
+    """A ``_reapers`` registry that cancels the first tasks of one kind at once.
+
+    Cancelling in ``__setitem__`` happens before the task's first step, so the
+    coroutine body (and its ``finally``) never runs.
+    """
+
+    def __init__(self, *, reaper: bool, times: int) -> None:
+        """Cancel ``times`` registered tasks that are (or are not) reapers."""
+        super().__init__()
+        self.reaper = reaper
+        self.times = times
+        self.cancelled: list[asyncio.Task[None]] = []
+
+    def __setitem__(self, key: Any, task: asyncio.Task[None]) -> None:  # ruff: ignore[any-type]
+        super().__setitem__(key, task)
+        if (task.get_name() == agy._REAPER_TASK) is self.reaper and self.times > 0:
+            self.times -= 1
+            self.cancelled.append(task)
+            task.cancel()
+
+
+class _CancelOnAdd(set[Any]):
+    """A ``_reclaims`` set that cancels its first task before its first step."""
+
+    cancelled = False
+
+    def add(self, element: Any) -> None:  # ruff: ignore[any-type]
+        super().add(element)
+        if not self.cancelled:
+            self.cancelled = True
+            element.cancel()
+
+
+@pytest.mark.asyncio
+async def test_reclaimer_cancelled_before_first_step_still_settles_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reclaimer that never runs cannot strand the child or the slot."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    monkeypatch.setattr(agy, "_reclaims", _CancelOnAdd())
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    semaphore, lease = await _locked_lease()
+    task = asyncio.create_task(agy.read_usage(binary, lease))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert _pid_gone(pids[0])
+        assert not agy._active
+        assert not agy._reapers
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_owner_cancelled_before_first_step_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An owner that never ran leaves a reaper, not a dead registry entry."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    registry = _CancelOnRegister(reaper=False, times=1)
+    monkeypatch.setattr(agy, "_reapers", registry)
+    agy._active.add(process)
+    try:
+        with contextlib.suppress(asyncio.CancelledError):
+            await agy._terminate(process, drain=True)
+        await asyncio.sleep(0.1)
+        (dead,) = registry.cancelled
+        assert dead.cancelled()
+        assert registry[process] is not dead
+        assert registry[process].get_name() == agy._REAPER_TASK
+        assert process in agy._active
+        os.kill(process.pid, signal.SIGKILL)
+        await asyncio.wait_for(process.wait(), 10)
+        await asyncio.sleep(0.1)
+        assert not registry
+        assert process not in agy._active
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
+        await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_lease_survives_reaper_cancelled_before_first_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lease never spins on a finished reaper; a successor takes over."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    semaphore, lease = await _locked_lease()
+    agy._active.add(process)
+    dead = asyncio.create_task(agy._reap_eventually(process), name=agy._REAPER_TASK)
+    agy._reapers[process] = dead
+    dead.cancel()
+    agy._release_when_gone(process, lease)
+    try:
+        await asyncio.sleep(0.3)
+        assert semaphore.locked()
+        assert dead.cancelled()
+        assert agy._reapers[process] is not dead
+        os.kill(process.pid, signal.SIGKILL)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert process not in agy._active
+        assert not agy._reapers
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
+        await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_cancelled_after_leader_exit_still_sweeps_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling during the SIGTERM wait kills a helper the leader outlived."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 5)
+    helper_file = tmp_path / "helper.pid"
+    helper = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(helper_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    leader = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {helper!r}])\n"
+        "time.sleep(60)\n"
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        leader,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    agy._active.add(process)
+    helper_pid = await _wait_for_pid(helper_file)
+    try:
+        owner = asyncio.create_task(agy._cleanup_owner(process, drain=False))
+        agy._reapers[process] = owner
+        for _ in range(200):  # SIGTERM kills the leader; the helper holds stdout
+            if process.returncode is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert process.returncode is not None
+        assert not _helper_gone(helper_pid)
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+        for _ in range(100):
+            if _helper_gone(helper_pid):
+                break
+            await asyncio.sleep(0.05)
+        assert _helper_gone(helper_pid)
+        assert not agy._active
+        assert not agy._reapers
+    finally:
+        _kill_quietly(helper_pid)
+        _kill_quietly(process.pid)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_owner_cancelled_before_first_step_after_leader_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the leader already reaped, the never-run owner is just unregistered."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "pass",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    await process.wait()
+    registry = _CancelOnRegister(reaper=False, times=1)
+    monkeypatch.setattr(agy, "_reapers", registry)
+    agy._active.add(process)
+    with contextlib.suppress(asyncio.CancelledError):
+        await agy._terminate(process)
+    await asyncio.sleep(0.1)
+    assert len(registry.cancelled) == 1
+    assert not registry
+    assert process not in agy._active

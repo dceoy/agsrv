@@ -610,6 +610,54 @@ def _unregister(process: asyncio.subprocess.Process) -> None:
     _active.discard(process)
 
 
+def _recover_owner(
+    process: asyncio.subprocess.Process, task: asyncio.Task[None]
+) -> None:
+    """Replace an owner that finished without running its own ``finally``.
+
+    Done-callback of every owner and reaper, registered when the task is
+    created. A task cancelled before its first step never runs its body, so
+    its registry entry would stay behind pointing at a finished task. Every
+    task that ran its ``finally`` has already popped or replaced its entry,
+    so a still-registered finished task is exactly the never-ran case. The
+    group is swept, the stdout transport closed, and a live leader is handed
+    to a fresh reaper (itself covered by this callback); a reaped one is
+    unregistered. Constant work, and one successor per cancellation.
+    """
+    if _reapers.get(process) is not task:
+        return
+    _signal_group(process, signal.SIGKILL)
+    _close_stdout(process)
+    if process.returncode is None:
+        _start_reaper(process)
+    else:
+        _unregister(process)
+
+
+def _register_owner(
+    process: asyncio.subprocess.Process, task: asyncio.Task[None]
+) -> asyncio.Task[None]:
+    """Make ``task`` the process's single owner, recoverable if it never runs.
+
+    Returns:
+        ``task``.
+    """
+    _reapers[process] = task
+    task.add_done_callback(lambda done: _recover_owner(process, done))
+    return task
+
+
+def _start_reaper(process: asyncio.subprocess.Process) -> asyncio.Task[None]:
+    """Replace the process's owner with a new reaper (no await in between).
+
+    Returns:
+        The registered reaper task.
+    """
+    return _register_owner(
+        process, asyncio.create_task(_reap_eventually(process), name=_REAPER_TASK)
+    )
+
+
 async def _reap_eventually(process: asyncio.subprocess.Process) -> None:
     """Own a leader that outlived the request-side deadline until it is reaped.
 
@@ -621,9 +669,7 @@ async def _reap_eventually(process: asyncio.subprocess.Process) -> None:
         await process.wait()
     finally:
         if process.returncode is None:
-            _reapers[process] = asyncio.create_task(
-                _reap_eventually(process), name=_REAPER_TASK
-            )
+            _start_reaper(process)
         else:
             _unregister(process)
 
@@ -638,6 +684,11 @@ def _release_when_gone(process: asyncio.subprocess.Process, lease: SlotLease) ->
     cannot leak.
     """
     owner = _reapers.get(process)
+    if owner is not None and owner.done():
+        # Finished without running its finally (cancelled before its first
+        # step): repair the registry now instead of re-attaching to it forever.
+        _recover_owner(process, owner)
+        owner = _reapers.get(process)
     if owner is None:
         lease.release()
         return
@@ -666,6 +717,7 @@ async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) ->
         else None
     )
     handed_off = False
+    killed = False
     try:
         if process.stdin is not None:
             process.stdin.close()
@@ -675,6 +727,7 @@ async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) ->
                 await asyncio.wait_for(process.wait(), TERMINATE_GRACE_SECONDS)
         # Escalate for the leader and any helpers left in the group.
         _signal_group(process, signal.SIGKILL)
+        killed = True
         if drainer is not None:
             # A helper that escaped the group could hold the pipe open.
             with contextlib.suppress(TimeoutError):
@@ -686,21 +739,20 @@ async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) ->
             handed_off = True
             # Swap owners without an await in between: the registry never
             # lacks an owner and never holds two.
-            _reapers[process] = asyncio.create_task(
-                _reap_eventually(process), name=_REAPER_TASK
-            )
+            _start_reaper(process)
     finally:
         if drainer is not None:
             drainer.cancel()
         _close_stdout(process)
         if not handed_off:
-            if process.returncode is None:
-                # Cancelled mid-stop: still escalate, and keep ownership with a
-                # reaper rather than dropping a live leader.
+            if not killed:
+                # Cancelled before the sweep: a same-group helper may outlive
+                # a leader that already exited, so escalate regardless.
                 _signal_group(process, signal.SIGKILL)
-                _reapers[process] = asyncio.create_task(
-                    _reap_eventually(process), name=_REAPER_TASK
-                )
+            if process.returncode is None:
+                # Keep ownership with a reaper rather than dropping a live
+                # leader.
+                _start_reaper(process)
             else:
                 _unregister(process)
 
@@ -725,8 +777,9 @@ async def _terminate(
     """
     owner = _reapers.get(process)
     if owner is None:
-        owner = asyncio.create_task(_cleanup_owner(process, drain=drain))
-        _reapers[process] = owner
+        owner = _register_owner(
+            process, asyncio.create_task(_cleanup_owner(process, drain=drain))
+        )
     # The cleanup owner is self-bounded; only the long-lived reaper needs a cap.
     bound = TERMINATE_GRACE_SECONDS if owner.get_name() == _REAPER_TASK else None
     with contextlib.suppress(TimeoutError):
@@ -1150,30 +1203,44 @@ def _settle_spawn(
         return
     process = spawn.result()
     if process in _active and process not in _reapers:
-        reclaim = asyncio.create_task(_reclaim(spawn, lease))
-        _reclaims.add(reclaim)
-        reclaim.add_done_callback(_reclaims.discard)
+        _start_reclaim(spawn, lease)
         return
     _release_when_gone(process, lease)
 
 
-async def _reclaim(
+def _start_reclaim(
     spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease | None
-) -> None:
+) -> asyncio.Task[None]:
+    """Start a tracked reclaimer whose completion always settles the lease.
+
+    The settle runs as a done-callback registered here, so it also fires when
+    the reclaimer is cancelled before its first step and its body (with any
+    ``finally``) never runs. It then either waits on the pending spawn,
+    releases a failed one, follows the child's owner, or starts a replacement
+    reclaimer for an ownerless child.
+
+    Returns:
+        The reclaimer task.
+    """
+    reclaim = asyncio.create_task(_reclaim(spawn))
+    _reclaims.add(reclaim)
+    reclaim.add_done_callback(_reclaims.discard)
+    if lease is not None:
+        reclaim.add_done_callback(lambda _task: _settle_spawn(spawn, lease))
+    return reclaim
+
+
+async def _reclaim(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
     """Take over a spawn whose request was cancelled and stop its child.
 
-    The caller's slot follows the child: it is released only once the spawn
-    has failed (no child) or the leader is reaped, however this task ends,
-    including its own cancellation before the process handle arrived.
+    The caller's slot is settled by ``_start_reclaim``'s done-callback, however
+    this task ends, including cancellation before its first step.
     """
     try:
         process = await asyncio.shield(spawn)
         await _terminate(process, drain=True)
     except Exception:  # ruff: ignore[blind-except]  # no child was started
         return
-    finally:
-        if lease is not None:
-            _settle_spawn(spawn, lease)
 
 
 async def _stop_child(
@@ -1233,9 +1300,7 @@ async def read_usage(binary: str, lease: SlotLease | None = None) -> dict[str, A
         # second cancellation can return it while the spawn is pending.
         if lease is not None:
             lease.claimed = True
-        reclaim = asyncio.create_task(_reclaim(spawn, lease))
-        _reclaims.add(reclaim)
-        reclaim.add_done_callback(_reclaims.discard)
+        reclaim = _start_reclaim(spawn, lease)
         await asyncio.wait(
             {reclaim}, timeout=RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
         )
