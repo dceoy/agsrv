@@ -336,13 +336,21 @@ def parse_usage(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_usage(payload: dict[str, Any]) -> bool:
+    usage = payload.get("usage")
+    return isinstance(usage, dict) and bool(cast("dict[str, Any]", usage))
+
+
 async def read_usage(
     binary: str | None, on_dispatch: Callable[[], None]
 ) -> dict[str, Any]:
     """Refresh subscription usage without a model turn.
 
+    When the refresh carries no usage, falls back to ``usage/read`` (the host's
+    last-observed usage, also without a model call).
+
     Returns:
-        The refreshed usage payload, or an empty dict if the refresh fails.
+        The usage payload, or an empty dict if the refresh fails.
 
     Raises:
         MuseUnavailableError: If the host is unavailable.
@@ -357,9 +365,18 @@ async def read_usage(
             raise MuseUnavailableError(msg)
         try:
             on_dispatch()
-            return dict(await client.request("usage/refresh"))
+            refreshed = dict(await client.request("usage/refresh"))
         except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
             return {}
+        if _has_usage(refreshed):
+            return refreshed
+        # A host with no in-process observation omits usage on refresh; ask for
+        # its last-observed usage (no model call) before reporting unavailable.
+        try:
+            observed = dict(await client.request("usage/read"))
+        except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
+            return refreshed
+        return observed if _has_usage(observed) else refreshed
     finally:
         await _close(client)
 
