@@ -18,6 +18,8 @@ _DEFAULT_CLAUDE_PERMISSION_MODE = "acceptEdits"
 _DEFAULT_CLAUDE_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
 _DEFAULT_MAX_CONCURRENCY = 2
 _DEFAULT_MAX_TIMEOUT_SECONDS = 3600.0
+_DEFAULT_WORKSPACE_LEASE_WAIT_SECONDS = 5.0
+_DEFAULT_TURN_IDLE_SECONDS = 1800.0
 _DEFAULT_CODEX_ENABLED = True
 _DEFAULT_MUSE_ENABLED = False
 _DEFAULT_AGY_BIN = "agy"
@@ -145,6 +147,10 @@ class Settings:
         claude_allowed_tools: Default tool allow-list for Claude runs.
         claude_max_concurrency: Maximum number of simultaneous Claude runs.
         max_timeout_seconds: Upper bound (and default) for run duration.
+        workspace_lease_wait_seconds: How long a synchronous query waits for a
+            busy workspace before failing with 409 ``workspace_busy``.
+        turn_idle_seconds: A turn with no backend progress for this long fails
+            with ``idle_timeout`` and releases its workspace lease.
         claude_sandbox_allowed_domains: Egress allow-list for Claude's sandboxed
             Bash.
         codex_bin: Optional path to the Codex executable.
@@ -179,6 +185,8 @@ class Settings:
     claude_allowed_tools: tuple[str, ...] = tuple(_DEFAULT_CLAUDE_TOOLS.split(","))
     claude_max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
     max_timeout_seconds: float = _DEFAULT_MAX_TIMEOUT_SECONDS
+    workspace_lease_wait_seconds: float = _DEFAULT_WORKSPACE_LEASE_WAIT_SECONDS
+    turn_idle_seconds: float = _DEFAULT_TURN_IDLE_SECONDS
     claude_sandbox_allowed_domains: tuple[str, ...] = (
         DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS
     )
@@ -205,7 +213,7 @@ class Settings:
     workspace_min_free_bytes: int = _DEFAULT_WORKSPACE_MIN_FREE_BYTES
     tmp_staging_dirs: tuple[tuple[Path, Path], ...] = ()
 
-    def __post_init__(self) -> None:
+    def __post_init__(self) -> None:  # ruff: ignore[complex-structure]
         """Validate the workspace root, numeric bounds and staging locations.
 
         Raises:
@@ -238,6 +246,11 @@ class Settings:
         if not math.isfinite(self.max_timeout_seconds) or self.max_timeout_seconds <= 0:
             msg = "AGSRV_MAX_TIMEOUT_SECONDS must be positive"
             raise ValueError(msg)
+        for name in ("workspace_lease_wait_seconds", "turn_idle_seconds"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                msg = f"AGSRV_{name.upper()} must be positive"
+                raise ValueError(msg)
         for name in (
             "jobs_retention_seconds",
             "tmp_min_free_bytes",
@@ -285,6 +298,13 @@ class Settings:
             ),
             max_timeout_seconds=_env_float(
                 "AGSRV_MAX_TIMEOUT_SECONDS", _DEFAULT_MAX_TIMEOUT_SECONDS
+            ),
+            workspace_lease_wait_seconds=_env_float(
+                "AGSRV_WORKSPACE_LEASE_WAIT_SECONDS",
+                _DEFAULT_WORKSPACE_LEASE_WAIT_SECONDS,
+            ),
+            turn_idle_seconds=_env_float(
+                "AGSRV_TURN_IDLE_SECONDS", _DEFAULT_TURN_IDLE_SECONDS
             ),
             claude_sandbox_allowed_domains=_env_claude_sandbox_domains(),
             codex_bin=os.environ.get("AGSRV_CODEX_BIN"),

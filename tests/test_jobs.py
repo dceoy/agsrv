@@ -313,9 +313,11 @@ def test_workspace_jobs_do_not_overlap(tmp_path: Path) -> None:
     """Even separate job IDs cannot mutate overlapping workspaces at once."""
     runner = MeteredRunner()
     with TestClient(create_app(_settings(tmp_path), runner)) as client:
-        one = client.post("/v1/jobs", headers=AUTH, json=BODY).json()["job_id"]
+        one = client.post("/v1/jobs", headers=AUTH, json={**BODY, "cwd": "."}).json()[
+            "job_id"
+        ]
         two = client.post(
-            "/v1/jobs", headers=AUTH, json={**BODY, "prompt": "next"}
+            "/v1/jobs", headers=AUTH, json={**BODY, "cwd": ".", "prompt": "next"}
         ).json()["job_id"]
         assert _wait(client, one)["status"] == "succeeded"
         assert _wait(client, two)["status"] == "succeeded"
@@ -570,8 +572,10 @@ def test_sync_claude_query_shares_job_workspace_lock(tmp_path: Path) -> None:
     """A sync query must not execute concurrently with a job in the same cwd."""
     runner = MeteredRunner()
     with TestClient(create_app(_settings(tmp_path), runner)) as client:
-        job_id = client.post("/v1/jobs", headers=AUTH, json=BODY).json()["job_id"]
-        query = client.post("/v1/query", headers=AUTH, json=BODY)
+        job_id = client.post(
+            "/v1/jobs", headers=AUTH, json={**BODY, "cwd": "."}
+        ).json()["job_id"]
+        query = client.post("/v1/query", headers=AUTH, json={**BODY, "cwd": "."})
         assert query.status_code == 200
         assert _wait(client, job_id)["status"] == "succeeded"
         assert runner.stream_calls == 2
@@ -620,11 +624,13 @@ def test_sync_codex_query_shares_job_workspace_lock(
     monkeypatch.setattr("agsrv.main._codex_available", fake_available)
     monkeypatch.setattr("agsrv.main.codex.run_codex", fake_codex)
     with TestClient(create_app(_settings(tmp_path), runner)) as client:
-        job_id = client.post("/v1/jobs", headers=AUTH, json=BODY).json()["job_id"]
+        job_id = client.post(
+            "/v1/jobs", headers=AUTH, json={**BODY, "cwd": "."}
+        ).json()["job_id"]
         response = client.post(
             "/v1/query",
             headers=AUTH,
-            json={"agent": "codex", "prompt": "inspect"},
+            json={"agent": "codex", "prompt": "inspect", "cwd": "."},
         )
         assert response.status_code == 200
         assert _wait(client, job_id)["status"] == "succeeded"

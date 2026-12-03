@@ -28,8 +28,8 @@ from tests.test_main import FakeRunner
 from tests.test_tmpguard import fds
 
 AUTH = {"Authorization": "Bearer secret"}
-CLAUDE = {"agent": "claude", "prompt": "test", "sandbox": False}
-CODEX = {"agent": "codex", "prompt": "test"}
+CLAUDE = {"agent": "claude", "prompt": "test", "sandbox": False, "cwd": "."}
+CODEX = {"agent": "codex", "prompt": "test", "cwd": "."}
 
 
 def _staging(app: Any) -> Path:  # ruff: ignore[any-type]
@@ -495,7 +495,7 @@ def test_rate_limits_use_private_tmpdir(
         assert client.get(path, headers=headers).status_code == 200
         assert runner.options is not None
         directory = Path(runner.options.env["TMPDIR"])
-        assert directory.parent == tmp_path
+        assert directory.parent.parent == tmp_path / ".agsrv-scratch"
         assert not directory.exists()
         monkeypatch.setattr(os, "statvfs", statvfs_stub(lambda: 0))
         runner.stream_calls = 0
@@ -575,7 +575,7 @@ def test_cheap_validation_precedes_admission(
     admit.assert_called_once()
 
 
-MUSE = {"agent": "muse", "prompt": "test"}
+MUSE = {"agent": "muse", "prompt": "test", "cwd": "."}
 
 
 @pytest.mark.parametrize("endpoint", ["/v1/query", "/v1/jobs"])

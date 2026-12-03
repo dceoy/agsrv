@@ -15,13 +15,15 @@ import logging
 import sqlite3
 from contextlib import aclosing, asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, BinaryIO, cast
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, cast
 from uuid import uuid4
 
 from fastapi import HTTPException, status
+from pydantic import Field, TypeAdapter, ValidationError
 
 from agsrv import agy, codex, muse
 from agsrv.claude import AgentExecutionError, build_options, collect_result
+from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
     AgyQueryRequest,
@@ -53,6 +55,10 @@ TERMINAL = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
 RETRY_AFTER = {"Retry-After": "5"}
 AnyRequest = QueryRequest | CodexQueryRequest | MuseQueryRequest | AgyQueryRequest
+_REQUEST: TypeAdapter[AnyRequest] = TypeAdapter(
+    Annotated[AnyRequest, Field(discriminator="agent")]
+)
+STATUSES = frozenset({"queued", "running"}) | TERMINAL
 
 
 def _now() -> str:
@@ -98,6 +104,7 @@ class JobManager:
         self.path = settings.jobs_db_path
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.workspaces: set[Path] = set()
+        self.lease_waiting: set[str] = set()
         self.workspace_condition = asyncio.Condition()
         self.running_slots = asyncio.Semaphore(
             settings.claude_max_concurrency
@@ -157,12 +164,18 @@ class JobManager:
                        ON jobs (caller, idempotency_key)
                        WHERE idempotency_key IS NOT NULL"""
                 )
+                # Jobs that never started are safe to run; started ones are not.
                 db.execute(
                     "UPDATE jobs SET status='interrupted', finished_at=?, "
                     "error_code='server_interrupted' "
-                    "WHERE status IN ('queued','running')",
+                    "WHERE status='running' OR (status='queued' "
+                    "AND started_at IS NOT NULL)",
                     (_now(),),
                 )
+                pending = db.execute(
+                    "SELECT * FROM jobs WHERE status='queued' "
+                    "AND started_at IS NULL ORDER BY created_at"
+                ).fetchall()
                 db.commit()
             self.path.chmod(0o600)
         except BaseException:
@@ -171,6 +184,57 @@ class JobManager:
             raise
         self.started = True
         self.stopping = False
+        self._reschedule(pending)
+
+    def _reschedule(self, rows: list[sqlite3.Row]) -> None:
+        """Re-validate and re-run jobs that were queued but never started."""
+        if not rows:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # no loop to schedule on: leave them queued
+            logger.warning("cannot reschedule %d queued jobs: no event loop", len(rows))
+            return
+        settings: Settings = self.app.state.settings
+        with closing(self._connect()) as db:
+            total = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+            ).fetchone()[0]
+        excess = max(0, total - settings.jobs_max_pending)  # limit lowered since
+        for index, row in enumerate(rows):
+            if index >= len(rows) - excess:  # newest jobs yield first
+                logger.warning("queued job %s exceeds pending limit", row["job_id"])
+                self._finish(row["job_id"], "failed", None, "queue_full")
+                continue
+            try:
+                body = _REQUEST.validate_json(row["request_json"])
+                admitted = self.app.state.anchors.admit(
+                    self._validate(body), scratch=body.cwd is None
+                )
+            except (ValidationError, HTTPException, OSError, ValueError):
+                logger.warning("queued job %s failed revalidation", row["job_id"])
+                self._finish(row["job_id"], "failed", None, "revalidation_failed")
+                continue
+            try:
+                check_space(settings, self.app.state.anchors, admitted)
+            except HTTPException:
+                admitted.close()
+                logger.warning("queued job %s: insufficient space", row["job_id"])
+                self._finish(row["job_id"], "failed", None, "revalidation_failed")
+                continue
+            with closing(self._connect()) as db:
+                db.execute(
+                    "UPDATE jobs SET workspace=? WHERE job_id=?",
+                    (str(admitted.path), row["job_id"]),
+                )
+                db.commit()
+            self._schedule(row["job_id"], body, admitted)
+
+    def _schedule(self, job_id: str, body: AnyRequest, admitted: Admitted) -> None:
+        task = asyncio.create_task(self._run(job_id, body, admitted))
+        task.add_done_callback(lambda _: admitted.close())  # even if never started
+        self.tasks[job_id] = task
+        task.add_done_callback(lambda _: self.tasks.pop(job_id, None))
 
     def _gc(self, db: sqlite3.Connection) -> None:
         """Expire only terminal records; their idempotency keys expire with them."""
@@ -240,7 +304,9 @@ class JobManager:
             or not idempotency_key.isprintable()
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Idempotency-Key")
-        admitted = self.app.state.anchors.admit(self._validate(body))
+        admitted = self.app.state.anchors.admit(
+            self._validate(body), scratch=body.cwd is None
+        )
         try:
             return self._enqueue(body, authorization, idempotency_key, admitted)
         except BaseException:
@@ -319,10 +385,7 @@ class JobManager:
                 ),
             )
             db.commit()
-        task = asyncio.create_task(self._run(job_id, body, admitted))
-        task.add_done_callback(lambda _: admitted.close())  # even if never started
-        self.tasks[job_id] = task
-        task.add_done_callback(lambda _: self.tasks.pop(job_id, None))
+        self._schedule(job_id, body, admitted)
         return self._accepted(job_id, "queued")
 
     @staticmethod
@@ -346,14 +409,16 @@ class JobManager:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
         return row
 
-    @staticmethod
-    def _public(row: sqlite3.Row) -> dict[str, Any]:
+    def _public(self, row: sqlite3.Row) -> dict[str, Any]:
         result = json.loads(row["result_json"]) if row["result_json"] else None
         code = row["error_code"]
+        waiting = row["status"] == "queued" and row["job_id"] in self.lease_waiting
         return {
             "job_id": row["job_id"],
             "agent": row["agent"],
             "status": row["status"],
+            "workspace": row["workspace"],
+            "waiting_for": "workspace" if waiting else None,
             "created_at": row["created_at"],
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],
@@ -370,6 +435,34 @@ class JobManager:
             Public job status and result.
         """
         return self._public(self._row(job_id, authorization))
+
+    def list(
+        self, authorization: str | None, state: str | None = None, limit: int = 50
+    ) -> dict[str, Any]:
+        """List the caller's jobs, newest first, without result bodies.
+
+        Returns:
+            Public job views under ``jobs``.
+
+        Raises:
+            HTTPException: If ``state`` is not a known job status.
+        """
+        if state is not None and state not in STATUSES:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown job status")
+        self.start()
+        caller = _principal(authorization)
+        with closing(self._connect()) as db:
+            self._gc(db)
+            db.commit()
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE caller=? "
+                "AND (? IS NULL OR status=?) "
+                "ORDER BY created_at DESC LIMIT ?",
+                (caller, state, state, limit),
+            ).fetchall()
+        return {
+            "jobs": [{**self._public(row), "result": None} for row in rows],
+        }
 
     def cancel(self, job_id: str, authorization: str | None) -> dict[str, Any]:
         """Request cancellation; queued jobs are cancelled atomically.
@@ -444,16 +537,50 @@ class JobManager:
             )
             db.commit()
 
-    async def _acquire_workspace(self, cwd: Path) -> None:
-        async with self.workspace_condition:
-            await self.workspace_condition.wait_for(
-                lambda: (
-                    not any(
-                        cwd.is_relative_to(active) or active.is_relative_to(cwd)
-                        for active in self.workspaces
-                    )
-                )
+    async def _acquire_workspace(
+        self, cwd: Path, *, wait: float | None = None, job_id: str | None = None
+    ) -> None:
+        """Take the workspace lease.
+
+        Args:
+            cwd: Workspace to lease.
+            wait: Maximum seconds to wait; ``None`` waits until the caller's
+                own deadline.
+            job_id: Durable job to flag as lease-waiting while blocked.
+
+        Raises:
+            HTTPException: 409 ``workspace_busy`` if ``wait`` elapses.
+        """
+
+        def free() -> bool:
+            return not any(
+                cwd.is_relative_to(active) or active.is_relative_to(cwd)
+                for active in self.workspaces
             )
+
+        async with self.workspace_condition:
+            if job_id is not None and not free():
+                self.lease_waiting.add(job_id)
+            try:
+                if wait is None:
+                    await self.workspace_condition.wait_for(free)
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            self.workspace_condition.wait_for(free), wait
+                        )
+                    except TimeoutError:
+                        raise HTTPException(
+                            status.HTTP_409_CONFLICT,
+                            detail={
+                                "code": "workspace_busy",
+                                "message": "workspace is leased by another turn",
+                            },
+                            headers=RETRY_AFTER,
+                        ) from None
+            finally:
+                if job_id is not None:
+                    self.lease_waiting.discard(job_id)
             self.workspaces.add(cwd)
 
     async def _release_workspace(self, cwd: Path) -> None:
@@ -462,9 +589,11 @@ class JobManager:
             self.workspace_condition.notify_all()
 
     @asynccontextmanager
-    async def workspace(self, cwd: Path) -> AsyncGenerator[None]:
+    async def workspace(
+        self, cwd: Path, *, wait: float | None = None
+    ) -> AsyncGenerator[None]:
         """Hold a shared exclusive workspace lease for any agent operation."""
-        await self._acquire_workspace(cwd)
+        await self._acquire_workspace(cwd, wait=wait)
         try:
             yield
         finally:
@@ -478,6 +607,7 @@ class JobManager:
         settings: Settings = self.app.state.settings
         anchors = self.app.state.anchors
         cwd = admitted.path
+        idle = settings.turn_idle_seconds
         if isinstance(body, QueryRequest):
             from agsrv.main import _claude_available, _SlotLease  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[import-outside-top-level]
 
@@ -491,11 +621,14 @@ class JobManager:
                 async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
                     home = service_home() if body.sandbox else None
                     options = build_options(body, settings, cwd, home, tmpdir)
+                    mark = new_turn_mark()
+                    options.env = {**options.env, TURN_MARK_ENV: mark}
                     runner = self.app.state.runner
                     stream = runner.stream(body.prompt, options)
-                    async with aclosing(
-                        cast("AsyncGenerator[Message]", stream)
-                    ) as messages:
+                    async with (
+                        idle_guard(idle, kill_mark=mark),
+                        aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
+                    ):
                         result = await collect_result(
                             messages, include_messages=body.include_messages
                         )
@@ -510,6 +643,7 @@ class JobManager:
             async with (
                 self.app.state.codex_semaphore,
                 turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                idle_guard(idle),
             ):
                 return await codex.run_codex(
                     prompt=body.prompt,
@@ -530,6 +664,7 @@ class JobManager:
             async with (
                 self.app.state.agy_semaphore,
                 turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                idle_guard(idle),
             ):
                 return await agy.run_agy(
                     prompt=body.prompt,
@@ -545,6 +680,7 @@ class JobManager:
         async with (
             self.app.state.muse_semaphore,
             turn_tmpdir(settings, anchors, admitted) as tmpdir,
+            idle_guard(idle),
         ):
             return await muse.run_muse(
                 prompt=body.prompt,
@@ -556,7 +692,7 @@ class JobManager:
                 sandbox=body.sandbox,
             )
 
-    async def _run(
+    async def _run(  # ruff: ignore[complex-structure]
         self,
         job_id: str,
         body: AnyRequest,
@@ -569,14 +705,16 @@ class JobManager:
                 body.timeout_seconds or self.app.state.settings.max_timeout_seconds
             )
             async with asyncio.timeout(timeout):
-                await self._acquire_workspace(cwd)
+                await self._acquire_workspace(cwd, job_id=job_id)
                 acquired = True
                 async with self.running_slots:
                     if not self._mark_running(job_id):
                         return
                     result = await self._execute(body, admitted)
             if result.get("is_error"):
-                self._finish(job_id, "failed", result, "agent_failed")
+                self._finish(
+                    job_id, "failed", result, result.get("error_code") or "agent_failed"
+                )
             else:
                 self._finish(job_id, "succeeded", result, None)
         except asyncio.CancelledError:
@@ -588,6 +726,8 @@ class JobManager:
             )
         except TimeoutError:
             self._finish(job_id, "failed", None, "deadline_exceeded")
+        except IdleTimeoutError:
+            self._finish(job_id, "failed", None, "idle_timeout")
         except SandboxSetupError:
             self._finish(job_id, "failed", None, "sandbox_unavailable")
         except AgentExecutionError:

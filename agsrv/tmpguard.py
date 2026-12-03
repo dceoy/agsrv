@@ -149,6 +149,90 @@ def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
         raise OSError(code, os.strerror(code), dst)
 
 
+SCRATCH_DIR = ".agsrv-scratch"
+_SCRATCH_DEPTH = 2
+
+
+def _open_scratch_parent(root_fd: int) -> int:
+    """Open ``SCRATCH_DIR`` below the root, recovering from a planted non-directory.
+
+    A symlink (or other non-directory) put at ``SCRATCH_DIR`` is unlinked, never
+    followed, and replaced by a real directory, so the fault is not sticky.
+
+    Returns:
+        A descriptor for the real scratch parent, owned by the caller.
+
+    Raises:
+        FileNotFoundError: If the entry vanished concurrently (caller retries).
+        TmpdirError: If a non-removable obstruction prevents creating it.
+    """
+    with suppress(FileExistsError):
+        os.mkdir(SCRATCH_DIR, 0o700, dir_fd=root_fd)
+    try:
+        return os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
+    except OSError as exc:
+        try:
+            os.unlink(SCRATCH_DIR, dir_fd=root_fd)  # the entry itself, never its target
+        except FileNotFoundError:
+            raise  # removed concurrently: the caller retries
+        except OSError as unlink_exc:  # e.g. EISDIR: a real directory we cannot open
+            msg = f"cannot use {SCRATCH_DIR}: {exc}"
+            raise TmpdirError(msg) from unlink_exc
+    logger.warning("replaced non-directory %s with a directory", SCRATCH_DIR)
+    os.mkdir(SCRATCH_DIR, 0o700, dir_fd=root_fd)
+    return os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
+
+
+def _make_scratch(root_fd: int, name: str) -> None:
+    """Create ``SCRATCH_DIR/name`` below the root descriptor.
+
+    Raises:
+        TmpdirError: If the directory cannot be created.
+    """
+    for _ in range(3):  # a concurrent close may remove the parent between calls
+        try:
+            parent = _open_scratch_parent(root_fd)
+        except FileNotFoundError:
+            continue
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileNotFoundError:
+            continue
+        finally:
+            os.close(parent)
+        return
+    msg = "cannot create scratch directory"
+    raise TmpdirError(msg)
+
+
+def sweep_scratch(root_fd: int) -> None:
+    """Remove empty scratch directories left behind by crashed turns.
+
+    Directories holding output are kept: they are results a client may continue
+    from by passing the path as an explicit ``cwd``.
+    """
+    with suppress(OSError):
+        parent = os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        try:
+            for name in os.listdir(parent):  # ruff: ignore[os-listdir]
+                with suppress(OSError):
+                    os.rmdir(name, dir_fd=parent)
+        finally:
+            os.close(parent)
+        os.rmdir(SCRATCH_DIR, dir_fd=root_fd)
+
+
+def _remove_scratch(root_fd: int, name: str) -> None:
+    """Remove an unused scratch directory (and the parent once empty)."""
+    with suppress(OSError):
+        parent = os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        try:
+            os.rmdir(name, dir_fd=parent)
+        finally:
+            os.close(parent)
+        os.rmdir(SCRATCH_DIR, dir_fd=root_fd)
+
+
 def _walk(root_fd: int, parts: tuple[str, ...]) -> int:
     """Open a descendant by descending one no-follow component at a time.
 
@@ -192,6 +276,7 @@ class Admitted:
     fd: int
     stage_fd: int
     _closed: bool = field(default=False, repr=False)
+    scratch: bool = False
 
     def revalidate(self) -> None:
         """Re-walk from the root and require the same directory object.
@@ -213,6 +298,8 @@ class Admitted:
         if not self._closed:
             self._closed = True
             os.close(self.fd)
+            if self.scratch:
+                _remove_scratch(self.anchors.root_fd, self.parts[-1])
             self.anchors.release()
 
 
@@ -284,6 +371,7 @@ class Anchors:
             msg = "this platform's shutil.rmtree is not symlink-attack resistant"
             raise TmpdirError(msg)
         self.root_fd, stages = _open_trusted(self.settings, self.root_path)
+        sweep_scratch(self.root_fd)
         self.stages = sorted(stages, key=lambda s: len(s[0].parts), reverse=True)
         self.is_open = True
 
@@ -292,31 +380,41 @@ class Anchors:
         # every cwd below it.
         return next(fd for mount, fd in self.stages if cwd.is_relative_to(mount))
 
-    def admit(self, cwd: Path) -> Admitted:
+    def admit(self, cwd: Path, *, scratch: bool = False) -> Admitted:
         """Bind an accepted canonical ``cwd`` to a held descriptor.
 
         Args:
             cwd: Canonical path already accepted by ``security.resolve_cwd``.
+            scratch: ``cwd`` is a fresh per-turn scratch path from
+                ``resolve_cwd(None)``: create it now and remove it on close if
+                empty. An explicit ``cwd`` (even inside the scratch area) is
+                opened as an ordinary existing directory.
 
         Returns:
             The admitted directory; the caller must close it.
 
         Raises:
             HTTPException: 503 if the directory cannot be opened safely.
+            TmpdirError: Internal: caught and reported as that 503.
         """
-        try:
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
             self.open()
             parts = cwd.relative_to(self.root_path).parts
+            if scratch:
+                if len(parts) != _SCRATCH_DEPTH or parts[0] != SCRATCH_DIR:
+                    msg = "unexpected scratch path"
+                    raise TmpdirError(msg)  # ruff: ignore[raise-within-try]
+                _make_scratch(self.root_fd, parts[1])
             stage_fd = self._stage_for(cwd)
             fd = _walk(self.root_fd, parts)
-        except (TmpdirError, ValueError) as exc:
+        except (TmpdirError, ValueError, OSError) as exc:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 f"Cannot prepare turn temporary directory: {exc}",
             ) from exc
         self._live += 1
         self._idle.clear()
-        return Admitted(self, cwd, parts, fd, stage_fd)
+        return Admitted(self, cwd, parts, fd, stage_fd, scratch=scratch)
 
     def release(self) -> None:
         """Record that one admitted descriptor was closed."""

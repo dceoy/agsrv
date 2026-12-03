@@ -26,6 +26,8 @@ from openai_codex.generated.v2_all import (
     TurnStatus,
 )
 
+from agsrv.idle import touch
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
@@ -171,6 +173,7 @@ async def collect_turn(handle: AsyncTurnHandle) -> TurnResult:
             cast("AsyncGenerator[Notification, None]", handle.stream())
         ) as stream:
             async for event in stream:
+                touch()
                 output = event
                 payload = event.payload
                 if (

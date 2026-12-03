@@ -17,6 +17,7 @@ from muse_code import (
 )
 from muse_code.facade.approval import ApprovalDecisionInput
 
+from agsrv.idle import current_toucher
 from agsrv.sandbox import SANDBOX_DENIED_ENV_VARS
 
 if TYPE_CHECKING:
@@ -259,6 +260,12 @@ async def run_muse(
             logger.warning("Muse approval could not be resolved: %r", failure)
 
         session.on_approval_error(_on_error)
+        toucher = current_toucher()
+
+        def _progress(*_args: object) -> None:
+            toucher()
+
+        client.on_notification(_progress)
         run_task = asyncio.create_task(
             session.run(prompt, reasoning_effort=effort)  # pyright: ignore[reportArgumentType]
         )

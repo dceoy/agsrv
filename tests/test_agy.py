@@ -308,6 +308,8 @@ async def test_happy_path_turn_with_usage(
         "result": "Hello, world",
         "model": "gemini-4-hydrogen-high",
         "is_error": False,
+        "error_code": None,
+        "permission_denials": 0,
         "duration_ms": result["duration_ms"],
         "usage": {
             "input_tokens": 11,
@@ -477,6 +479,7 @@ async def test_prompt_rpc_error_is_terminal_failure(fake: Fake) -> None:
     result = await fake.run()
     assert result["is_error"] is True
     assert result["backend"]["error_code"] == -32603
+    assert result["error_code"] == "agy_rpc_error"  # not masked as empty_result
     assert result["backend"]["stop_reason"] is None
     assert result["usage"] is None
     assert "secret" not in json.dumps(result)
@@ -823,6 +826,8 @@ RESULT = {
     "result": "ok",
     "model": "gemini-4-hydrogen-high",
     "is_error": False,
+    "error_code": None,
+    "permission_denials": 0,
     "duration_ms": 1,
     "usage": {"input_tokens": 1},
     "backend": {"requested_model": None, "reported_model": "gemini-4-hydrogen-high"},
@@ -887,7 +892,7 @@ def test_query_success_and_discovery(
     assert kwargs["model"] == "gemini-4-hydrogen-low"
     assert kwargs["binary"] == "/opt/agy"
     assert kwargs["sandbox"] is True
-    assert kwargs["cwd"] == str(tmp_path)
+    assert Path(kwargs["cwd"]).parent == tmp_path.resolve() / ".agsrv-scratch"
     assert run.await_count == 1
     assert probe.await_count == 1  # cached for the query
     response = client.post(
@@ -1378,3 +1383,39 @@ async def test_lifespan_shutdown_interrupts_active_agy_job_cleanly(
     record = app.state.jobs.get(job["job_id"], "Bearer key")
     assert record["status"] == "interrupted"
     assert record["error"]["code"] == "server_interrupted"
+
+
+@pytest.mark.asyncio
+async def test_silent_turn_is_empty_result(fake: Fake) -> None:
+    """A turn with no text and no denials is an error, not a success."""
+    fake.scenario("ok", silent="1")
+    result = await fake.run()
+    assert result["result"] is None
+    assert result["is_error"] is True
+    assert result["error_code"] == "empty_result"
+    assert result["permission_denials"] == 0
+
+
+@pytest.mark.asyncio
+async def test_silent_turn_after_denials_is_permission_denied(fake: Fake) -> None:
+    """Denied permissions with no result surface at the top level."""
+    options = [{"optionId": "no", "kind": "reject_once"}]
+    fake.scenario("permission", options=json.dumps(options), silent="1")
+    result = await fake.run()
+    assert result["is_error"] is True
+    assert result["error_code"] == "permission_denied"
+    assert result["permission_denials"] == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "denials", "expected"),
+    [
+        ("hi", 0, None),
+        ("hi", 3, None),
+        (None, 0, "empty_result"),
+        (None, 2, "permission_denied"),
+    ],
+)
+def test_guard_code(text: str | None, denials: int, expected: str | None) -> None:
+    """Classify empty turns."""
+    assert agy.guard_code(text, denials) == expected
