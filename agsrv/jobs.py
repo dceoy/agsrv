@@ -450,16 +450,15 @@ class JobManager:
         if state is not None and state not in STATUSES:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown job status")
         self.start()
-        query = "SELECT * FROM jobs WHERE caller=?"
-        args: list[Any] = [_principal(authorization)]
-        if state is not None:
-            query += " AND status=?"
-            args.append(state)
+        caller = _principal(authorization)
         with closing(self._connect()) as db:
             self._gc(db)
             db.commit()
             rows = db.execute(
-                query + " ORDER BY created_at DESC LIMIT ?", (*args, limit)
+                "SELECT * FROM jobs WHERE caller=? "
+                "AND (? IS NULL OR status=?) "
+                "ORDER BY created_at DESC LIMIT ?",
+                (caller, state, state, limit),
             ).fetchall()
         return {
             "jobs": [{**self._public(row), "result": None} for row in rows],
