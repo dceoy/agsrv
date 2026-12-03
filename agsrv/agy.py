@@ -795,7 +795,16 @@ async def _terminate(
     graces. A leader still unreaped then is handed to a background reaper
     that keeps it in ``_active`` until it exits.
     """
-    owner = _ensure_owner(process, drain=drain)
+    await _join_owner(_ensure_owner(process, drain=drain))
+
+
+async def _join_owner(owner: asyncio.Task[None]) -> None:
+    """Wait for exactly this owner task, within the usual bounds.
+
+    Callers that retained the task from ``_ensure_owner`` join it directly
+    instead of looking the process up again, which could start a second owner
+    (and a second group sweep) if the first already finished and unregistered.
+    """
     # The cleanup owner is self-bounded; only the long-lived reaper needs a cap.
     bound = TERMINATE_GRACE_SECONDS if owner.get_name() == _REAPER_TASK else None
     with contextlib.suppress(TimeoutError):
@@ -830,17 +839,17 @@ async def _close(
     A leader handed to the background reaper keeps ``lease`` (pinned) until it
     is gone, so the caller finishing never frees capacity a live child owns.
     """
+    owner = _ensure_owner(process, drain=False)
 
     async def cleanup() -> None:
         try:
-            await _terminate(process)
+            await _join_owner(owner)
         finally:
             if peer is not None:
                 await peer.stop()
 
     # Owner and lease hand-off are settled by this caller, not the shielded
     # task, so a task cancelled before its first step cannot skip them.
-    _ensure_owner(process, drain=False)
     try:
         await _shielded(cleanup())
     finally:
@@ -1269,9 +1278,9 @@ async def _stop_child(
     """Run the bounded group cleanup, then pass the slot to a surviving owner."""
     # Register the owner before the shielded task exists: if that task is
     # cancelled before its first step, the owner still runs the cleanup.
-    _ensure_owner(process, drain=True)
+    owner = _ensure_owner(process, drain=True)
     try:
-        await _shielded(_terminate(process, drain=True))
+        await _shielded(_join_owner(owner))
     finally:
         _keep_lease_while_live(process, lease)
 

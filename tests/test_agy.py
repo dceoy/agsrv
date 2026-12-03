@@ -805,11 +805,11 @@ async def test_close_finishes_cleanup_when_cancelled(
     """Cleanup completes even if the caller is cancelled meanwhile."""
     finished = asyncio.Event()
 
-    async def slow_terminate(_process: object) -> None:
+    async def slow_join(_owner: object) -> None:
         await asyncio.sleep(0.05)
         finished.set()
 
-    monkeypatch.setattr(agy, "_terminate", slow_terminate)
+    monkeypatch.setattr(agy, "_join_owner", slow_join)
     monkeypatch.setattr(agy, "_ensure_owner", _no_owner)  # fake process
     task = asyncio.create_task(agy._close(object(), None))  # pyright: ignore[reportArgumentType]
     await asyncio.sleep(0)
@@ -3008,3 +3008,40 @@ async def test_reclaimer_cancelled_before_first_step_without_lease_reaps_child(
     finally:
         _kill_quietly(pids[0] if pids else None)
         release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["usage", "close"])
+async def test_closing_reaped_child_sweeps_its_group_exactly_once(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """The shielded step joins the retained owner, never a second lookup.
+
+    An owner for an already-exited child can finish and unregister before a
+    fresh registry lookup; that lookup would start a second owner and signal a
+    possibly reused group ID again.
+    """
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "pass",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    await process.wait()
+    sweeps: list[object] = []
+    real_signal_group = agy._signal_group  # pyright: ignore[reportPrivateUsage]
+
+    def record(target: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+        if sig == signal.SIGKILL:
+            sweeps.append(target.pid)
+        real_signal_group(target, sig)
+
+    monkeypatch.setattr(agy, "_signal_group", record)
+    agy._active.add(process)
+    _, lease = await _locked_lease()
+    await _stop_via(entry, process, lease)
+    await asyncio.sleep(0.1)
+    assert sweeps == [process.pid]
+    assert process not in agy._reapers
