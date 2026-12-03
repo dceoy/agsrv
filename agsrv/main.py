@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, TypeVar, cast
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agsrv import agy, claude, codex, muse
@@ -62,6 +62,8 @@ DISCONNECT_POLL_INTERVAL = 0.1
 PROBE_TIMEOUT = 10.0
 MUSE_PROBE_TIMEOUT = 10.0
 AGY_PROBE_TTL = 30.0
+AGY_USAGE_TTL = 60.0
+_USAGE_RESPONSE: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 # Keep detached Codex cleanup alive if the request task is cancelled.
 _pump_tasks: set[asyncio.Task[Any]] = set()
@@ -158,6 +160,7 @@ class _SlotLease:
         self.semaphore = semaphore
         self.released = False
         self.claimed = False
+        self.pinned = False
 
     def release(self) -> None:
         """Return the slot if it is still held."""
@@ -307,7 +310,8 @@ def _detach_probe(task: asyncio.Task[Any], lease: _SlotLease) -> None:
 
     def finished(operation: asyncio.Task[Any]) -> None:
         _pump_tasks.discard(operation)
-        lease.release()
+        if not lease.pinned:  # a live child's own reaper returns a pinned slot
+            lease.release()
         with suppress(asyncio.CancelledError):
             operation.exception()
 
@@ -459,8 +463,8 @@ async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bo
     async with app.state.agy_probe_lock:
         if time.monotonic() >= app.state.agy_probe_expires:
 
-            def operation() -> Coroutine[Any, Any, bool]:
-                return agy.probe(settings.agy_bin)
+            def operation(held: _SlotLease) -> Callable[[], Coroutine[Any, Any, bool]]:
+                return lambda: agy.probe(settings.agy_bin, held)
 
             if lease is None:
                 semaphore: asyncio.Semaphore = app.state.agy_semaphore
@@ -469,15 +473,23 @@ async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bo
                     return cast("bool", app.state.agy_healthy)
                 async with _semaphore_slot(semaphore) as acquired:
                     app.state.agy_healthy = await _timed_probe(
-                        app, acquired, operation, "agy"
+                        app, acquired, operation(acquired), "agy"
                     )
             else:
-                app.state.agy_healthy = await _timed_probe(app, lease, operation, "agy")
+                app.state.agy_healthy = await _timed_probe(
+                    app, lease, operation(lease), "agy"
+                )
             app.state.agy_probe_expires = time.monotonic() + AGY_PROBE_TTL
     return cast("bool", app.state.agy_healthy)
 
 
-async def _agy_query(  # ruff: ignore[complex-structure]
+def _agy_busy() -> HTTPException:
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS, "agent concurrency limit reached"
+    )
+
+
+async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
     body: AgyQueryRequest, request: Request
 ) -> dict[str, Any]:
     """Run one agy turn; everything up to the slot is checked before spawn.
@@ -488,6 +500,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
     Raises:
         HTTPException: On policy, admission, capacity, model, availability,
             protocol or deadline failures.
+        _agy_busy: 429 when a readiness probe child still owns the only slot.
     """
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
@@ -529,6 +542,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
                         binary=settings.agy_bin,
                         tmpdir=str(tmpdir),
                         sandbox=body.sandbox,
+                        lease=lease,
                     )
 
             async with asyncio.timeout(timeout):
@@ -537,6 +551,8 @@ async def _agy_query(  # ruff: ignore[complex-structure]
                         status.HTTP_503_SERVICE_UNAVAILABLE,
                         "agy is disabled or unavailable",
                     )
+                if lease.pinned:
+                    raise _agy_busy()  # ruff: ignore[raise-within-try]
                 handed_off = True  # the detachable task now owns the descriptor
                 return await _await_codex(execute(), lease, on_done=admitted.close)
     except TimeoutError as exc:
@@ -901,7 +917,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                 "supports": {
                     "sandbox": True,
                     "network_access": False,
-                    "rate_limits": False,
+                    "rate_limits": True,
                     "streaming": False,
                 },
             },
@@ -1088,7 +1104,69 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                 status.HTTP_502_BAD_GATEWAY, "Muse rate limits failed"
             ) from exc
 
-    _ = (health, info, agents, claude_rate_limits, rate_limits, muse_rate_limits)
+    @app.get(
+        "/v1/agents/agy/rate-limits",
+        dependencies=[Auth],
+        response_model=dict[str, Any],
+    )
+    async def agy_rate_limits(request: Request) -> dict[str, Any]:
+        settings: Settings = request.app.state.settings
+        if not settings.agy_enabled or (
+            time.monotonic() < app.state.agy_probe_expires and not app.state.agy_healthy
+        ):
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
+            )
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
+            async with asyncio.timeout(settings.max_timeout_seconds):
+                async with app.state.agy_usage_lock:
+                    if time.monotonic() < app.state.agy_usage_expires:
+                        return cast("dict[str, Any]", app.state.agy_usage)
+                    async with _semaphore_slot(app.state.agy_semaphore) as lease:
+                        if not await _agy_available(app, lease=lease):
+                            raise HTTPException(  # ruff: ignore[raise-within-try]
+                                status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "agy is disabled or unavailable",
+                            )
+                        if lease.pinned:
+                            # The probe's child is still being reaped and owns
+                            # the slot: never start the usage child beside it.
+                            raise _agy_busy()  # ruff: ignore[raise-within-try]
+                        raw = await agy.read_usage(settings.agy_bin, lease=lease)
+                        usage = {**agy.parse_usage(raw), "backend": raw}
+                        try:
+                            # Encode to the actual JSON bytes (not just JSON-mode
+                            # Python objects, which accept lone surrogates the
+                            # response encoder rejects): never cache what the
+                            # framework cannot send.
+                            _USAGE_RESPONSE.dump_json(usage)
+                        except Exception:  # ruff: ignore[blind-except]  # fail closed
+                            empty: dict[str, Any] = {}
+                            usage = {**agy.parse_usage(empty), "backend": empty}
+                        app.state.agy_usage = usage
+                        app.state.agy_usage_expires = time.monotonic() + AGY_USAGE_TTL
+                        return cast("dict[str, Any]", app.state.agy_usage)
+        except TimeoutError as exc:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT, "agy rate limits timed out"
+            ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("agy rate limits failed")
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "agy rate limits failed"
+            ) from exc
+
+    _ = (
+        health,
+        info,
+        agents,
+        claude_rate_limits,
+        rate_limits,
+        muse_rate_limits,
+        agy_rate_limits,
+    )
 
 
 def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, too-many-statements]
@@ -1329,6 +1407,9 @@ def create_app(
     app.state.agy_probe_lock = asyncio.Lock()
     app.state.agy_probe_expires = 0.0
     app.state.agy_healthy = False
+    app.state.agy_usage_lock = asyncio.Lock()
+    app.state.agy_usage_expires = 0.0
+    app.state.agy_usage = {}
     app.state.jobs = JobManager(app)
     _add_meta_routes(app, settings)
     _add_query_routes(app)

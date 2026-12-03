@@ -271,8 +271,7 @@ after `session/cancel`; an incompatible handshake or a missing login is 503.
 Durable jobs persist the same envelope; their error codes add
 `agent_protocol_error`, `agent_unavailable` and `model_unsupported`. The
 backend is disabled by default (`AGSRV_AGY_ENABLED=false`) and defaults to two
-active turns across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=2`). There is
-no agy rate-limits route.
+active turns across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=2`).
 
 ## `GET /v1/agents`
 
@@ -315,6 +314,19 @@ Actively refreshes subscription usage via the experimental Muse host
 payload. Results are cached for 60 seconds, so repeated polls can return the same
 windows and `fetched_at` even if account usage changes; the timestamp is the read
 time of the cached observation. If the refresh fails or has no usable windows, `available` is false. Disabled or unavailable Muse returns 503;
+backend failures return 502 and timeouts return 504.
+
+## `GET /v1/agents/agy/rate-limits`
+
+Runs `agy usage --json` (agy 1.5.22+) with the service user's real HOME and
+returns the normalized quota groups without a model turn. Each group
+(`Gemini Models`, `Claude and GPT models`) carries `five_hour` and
+`seven_day` windows with `used_percent`, `remaining_fraction`, an ISO 8601
+`resets_at`, and a `disabled` flag (the 5-hour window is disabled while its
+weekly window is exhausted), or null when unavailable. `raw` and `backend`
+preserve the CLI envelope. Results are cached for 60 seconds. If the CLI
+fails, is older than 1.5.22 (no `usage` subcommand), or returns no usable
+buckets, `available` is false. Disabled or unavailable agy returns 503;
 backend failures return 502 and timeouts return 504.
 
 ## `GET /v1/agents/codex/rate-limits`

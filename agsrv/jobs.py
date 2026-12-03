@@ -599,6 +599,39 @@ class JobManager:
         finally:
             await self._release_workspace(cwd)
 
+    async def _execute_agy(
+        self, body: AgyQueryRequest, admitted: Admitted
+    ) -> dict[str, Any]:
+        """Run an agy job; its slot follows a child that outlives the turn.
+
+        Returns:
+            The agy result envelope.
+        """
+        from agsrv.main import _SlotLease  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[import-outside-top-level]
+
+        settings: Settings = self.app.state.settings
+        # The same semaphore bounds agy queries: one account-wide limit.
+        semaphore: asyncio.Semaphore = self.app.state.agy_semaphore
+        await semaphore.acquire()
+        lease = _SlotLease(semaphore)
+        try:
+            async with (
+                turn_tmpdir(settings, self.app.state.anchors, admitted) as tmpdir,
+                idle_guard(settings.turn_idle_seconds),
+            ):
+                return await agy.run_agy(
+                    prompt=body.prompt,
+                    cwd=str(admitted.path),
+                    model=body.model or settings.agy_model,
+                    binary=settings.agy_bin,
+                    tmpdir=str(tmpdir),
+                    sandbox=body.sandbox,
+                    lease=lease,
+                )
+        finally:
+            if not lease.claimed:
+                lease.release()
+
     async def _execute(
         self,
         body: AnyRequest,
@@ -660,20 +693,7 @@ class JobManager:
             if not settings.agy_enabled:
                 msg = "agy unavailable"
                 raise agy.AgyUnavailableError(msg)
-            # The same semaphore bounds agy queries: one account-wide limit.
-            async with (
-                self.app.state.agy_semaphore,
-                turn_tmpdir(settings, anchors, admitted) as tmpdir,
-                idle_guard(idle),
-            ):
-                return await agy.run_agy(
-                    prompt=body.prompt,
-                    cwd=str(cwd),
-                    model=body.model or settings.agy_model,
-                    binary=settings.agy_bin,
-                    tmpdir=str(tmpdir),
-                    sandbox=body.sandbox,
-                )
+            return await self._execute_agy(body, admitted)
         if not settings.muse_enabled:
             msg = "Muse unavailable"
             raise RuntimeError(msg)
