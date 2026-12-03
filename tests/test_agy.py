@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from agsrv import agy, main, sandbox
 from agsrv.config import Settings
@@ -1133,7 +1134,7 @@ async def test_probe_coalesces_and_lease_paths(
     """Concurrent readiness checks share one probe; a held lease is reused."""
     calls = 0
 
-    async def probe(_binary: str) -> bool:
+    async def probe(_binary: str, _lease: object = None) -> bool:
         nonlocal calls
         calls += 1
         await asyncio.sleep(0.01)
@@ -2347,10 +2348,11 @@ async def test_read_usage_releases_lease_when_spawn_fails_after_cancel(
 
 
 @pytest.mark.asyncio
-async def test_read_usage_releases_lease_when_reclaimer_is_cancelled(
+async def test_read_usage_keeps_lease_when_reclaimer_is_cancelled_mid_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A cancelled reclaimer never leaks the slot."""
+    """A cancelled reclaimer cannot free a slot whose child is still being spawned."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
     binary, pid_file = _sleeping_usage_binary(tmp_path)
     release, pids = _slow_spawn(monkeypatch)
     semaphore, lease = await _locked_lease()
@@ -2363,7 +2365,13 @@ async def test_read_usage_releases_lease_when_reclaimer_is_cancelled(
             reclaim.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
+        await asyncio.sleep(0.3)
+        assert semaphore.locked()  # the spawn has not ended, the child is live
+        assert not _pid_gone(pids[0])
+        release.set()
         await asyncio.wait_for(_until_free(semaphore), 10)
+        assert _pid_gone(pids[0])  # the slot returned only after the child died
+        assert not agy._active
     finally:
         _kill_quietly(pids[0] if pids else None)
         release.set()
@@ -2413,11 +2421,166 @@ async def test_lease_follows_owner_into_reaper_and_survives_reaper_cancel(
         reaper = agy._reapers[process]
         reaper.cancel()
         await asyncio.gather(reaper, return_exceptions=True)
+        await asyncio.sleep(0.3)
+        # Cancelling the reaper did not reap the leader: capacity stays held
+        # and a successor reaper owns the process.
+        assert semaphore.locked()
+        assert process in agy._active
+        assert agy._reapers[process] is not reaper
+        os.kill(process.pid, signal.SIGKILL)
+        await asyncio.wait_for(process.wait(), 10)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert process not in agy._active
+        assert not agy._reapers
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
+        await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cleanup_owner_keeps_live_leader_and_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling the cleanup owner mid-stop hands the live leader to a reaper."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    semaphore, lease = await _locked_lease()
+    agy._active.add(process)
+    owner = asyncio.create_task(agy._cleanup_owner(process, drain=True))
+    agy._reapers[process] = owner
+    try:
+        await asyncio.sleep(0.05)
+        agy._release_when_gone(process, lease)
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+        await asyncio.sleep(0.3)
+        assert semaphore.locked()
+        assert agy._reapers[process].get_name() == agy._REAPER_TASK
+        os.kill(process.pid, signal.SIGKILL)
         await asyncio.wait_for(_until_free(semaphore), 10)
         assert process not in agy._active
     finally:
-        os.kill(process.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
         await process.wait()
+
+
+def _stalled_probe_binary(tmp_path: Path) -> tuple[str, Path, Path]:
+    """An agy whose handshake succeeds, then ignores stdin close and lingers."""
+    pid_file = tmp_path / "acp.pid"
+    usage_marker = tmp_path / "usage.started"
+    body = (
+        "import json, os, sys, time\n"
+        f"if sys.argv[1:2] == [{agy.USAGE_SUBCOMMAND!r}]:\n"
+        f"    open({str(usage_marker)!r}, 'w').write('x')\n"
+        f"    sys.stdout.write({json.dumps(json.dumps(USAGE_RAW))})\n"
+        "    sys.exit(0)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        f"result = {_init()!r}\n"
+        "print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}),"
+        " flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    return _usage_binary(tmp_path, body), pid_file, usage_marker
+
+
+@pytest.mark.asyncio
+async def test_cold_rate_limits_probe_keeps_slot_until_leader_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A passed handshake with stalled cleanup must not free the only slot."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.1)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    binary, pid_file, usage_marker = _stalled_probe_binary(tmp_path)
+    app = _app(tmp_path, agy_bin=binary, agy_max_concurrency=1)
+    url = "/v1/agents/agy/rate-limits"
+    pid: int | None = None
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            headers=HEADERS,
+        ) as http:
+            response = await asyncio.wait_for(http.get(url), 20)
+            pid = _read_pid(pid_file)
+            assert response.status_code == 429
+            assert not usage_marker.exists()  # no usage child beside the probe
+            assert app.state.agy_semaphore.locked()  # the live leader owns it
+            again = await asyncio.wait_for(http.get(url), 20)
+            assert again.status_code == 429
+            assert not usage_marker.exists()
+            assert pid is not None
+            _kill_quietly(pid)
+            await asyncio.wait_for(_until_free(app.state.agy_semaphore), 10)
+            assert not agy._active
+    finally:
+        _kill_quietly(pid or _read_pid(pid_file))
+
+
+@pytest.mark.asyncio
+async def test_listing_probe_and_turn_keep_slot_for_stalled_leader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The readiness listing and a turn also hold the slot through reaping."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.1)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    binary, pid_file, _ = _stalled_probe_binary(tmp_path)
+    app = _app(tmp_path, agy_bin=binary, agy_max_concurrency=1)
+    pid: int | None = None
+    try:
+        assert await asyncio.wait_for(main._agy_available(app), 20) is True
+        pid = _read_pid(pid_file)
+        assert app.state.agy_semaphore.locked()
+        assert pid is not None
+        _kill_quietly(pid)
+        await asyncio.wait_for(_until_free(app.state.agy_semaphore), 10)
+        assert not agy._active
+    finally:
+        _kill_quietly(pid or _read_pid(pid_file))
+
+
+@pytest.mark.asyncio
+async def test_timed_out_probe_keeps_slot_for_live_leader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probe cancelled at its deadline does not free a slot its child holds."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.1)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    monkeypatch.setattr(main, "PROBE_TIMEOUT", 0.01)
+    binary, pid_file, _ = _stalled_probe_binary(tmp_path)
+    app = _app(tmp_path, agy_bin=binary, agy_max_concurrency=1)
+    pid: int | None = None
+    try:
+        assert await asyncio.wait_for(main._agy_available(app), 20) is False
+        pid = await _wait_for_pid(pid_file)
+        await asyncio.sleep(0.5)
+        assert app.state.agy_semaphore.locked()
+        _kill_quietly(pid)
+        await asyncio.wait_for(_until_free(app.state.agy_semaphore), 10)
+    finally:
+        _kill_quietly(pid or _read_pid(pid_file))
+
+
+def test_query_route_refuses_turn_while_probe_child_holds_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probe that pinned the slot to a live child blocks the turn spawn."""
+
+    async def pinning_probe(_binary: str, lease: Any = None) -> bool:  # ruff: ignore[any-type, unused-async]
+        lease.claimed = True
+        lease.pinned = True
+        return True
+
+    run = AsyncMock()
+    monkeypatch.setattr(agy, "probe", pinning_probe)
+    monkeypatch.setattr(agy, "run_agy", run)
+    client = TestClient(_app(tmp_path))
+    response = client.post(
+        "/v1/query", json={"agent": "agy", "prompt": "x"}, headers=HEADERS
+    )
+    assert response.status_code == 429
+    run.assert_not_called()
 
 
 @pytest.mark.asyncio

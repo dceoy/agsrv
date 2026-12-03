@@ -160,6 +160,7 @@ class _SlotLease:
         self.semaphore = semaphore
         self.released = False
         self.claimed = False
+        self.pinned = False
 
     def release(self) -> None:
         """Return the slot if it is still held."""
@@ -309,7 +310,8 @@ def _detach_probe(task: asyncio.Task[Any], lease: _SlotLease) -> None:
 
     def finished(operation: asyncio.Task[Any]) -> None:
         _pump_tasks.discard(operation)
-        lease.release()
+        if not lease.pinned:  # a live child's own reaper returns a pinned slot
+            lease.release()
         with suppress(asyncio.CancelledError):
             operation.exception()
 
@@ -461,8 +463,8 @@ async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bo
     async with app.state.agy_probe_lock:
         if time.monotonic() >= app.state.agy_probe_expires:
 
-            def operation() -> Coroutine[Any, Any, bool]:
-                return agy.probe(settings.agy_bin)
+            def operation(held: _SlotLease) -> Callable[[], Coroutine[Any, Any, bool]]:
+                return lambda: agy.probe(settings.agy_bin, held)
 
             if lease is None:
                 semaphore: asyncio.Semaphore = app.state.agy_semaphore
@@ -471,15 +473,23 @@ async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bo
                     return cast("bool", app.state.agy_healthy)
                 async with _semaphore_slot(semaphore) as acquired:
                     app.state.agy_healthy = await _timed_probe(
-                        app, acquired, operation, "agy"
+                        app, acquired, operation(acquired), "agy"
                     )
             else:
-                app.state.agy_healthy = await _timed_probe(app, lease, operation, "agy")
+                app.state.agy_healthy = await _timed_probe(
+                    app, lease, operation(lease), "agy"
+                )
             app.state.agy_probe_expires = time.monotonic() + AGY_PROBE_TTL
     return cast("bool", app.state.agy_healthy)
 
 
-async def _agy_query(  # ruff: ignore[complex-structure]
+def _agy_busy() -> HTTPException:
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS, "agent concurrency limit reached"
+    )
+
+
+async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
     body: AgyQueryRequest, request: Request
 ) -> dict[str, Any]:
     """Run one agy turn; everything up to the slot is checked before spawn.
@@ -490,6 +500,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
     Raises:
         HTTPException: On policy, admission, capacity, model, availability,
             protocol or deadline failures.
+        _agy_busy: 429 when a readiness probe child still owns the only slot.
     """
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
@@ -531,6 +542,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
                         binary=settings.agy_bin,
                         tmpdir=str(tmpdir),
                         sandbox=body.sandbox,
+                        lease=lease,
                     )
 
             async with asyncio.timeout(timeout):
@@ -539,6 +551,8 @@ async def _agy_query(  # ruff: ignore[complex-structure]
                         status.HTTP_503_SERVICE_UNAVAILABLE,
                         "agy is disabled or unavailable",
                     )
+                if lease.pinned:
+                    raise _agy_busy()  # ruff: ignore[raise-within-try]
                 handed_off = True  # the detachable task now owns the descriptor
                 return await _await_codex(execute(), lease, on_done=admitted.close)
     except TimeoutError as exc:
@@ -1114,6 +1128,10 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                                 status.HTTP_503_SERVICE_UNAVAILABLE,
                                 "agy is disabled or unavailable",
                             )
+                        if lease.pinned:
+                            # The probe's child is still being reaped and owns
+                            # the slot: never start the usage child beside it.
+                            raise _agy_busy()  # ruff: ignore[raise-within-try]
                         raw = await agy.read_usage(settings.agy_bin, lease=lease)
                         usage = {**agy.parse_usage(raw), "backend": raw}
                         try:

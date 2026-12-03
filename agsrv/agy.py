@@ -105,10 +105,13 @@ class SlotLease(Protocol):
     """A concurrency slot the caller holds and a detached owner may take over.
 
     ``claimed`` tells the caller the slot is no longer its to release;
+    ``pinned`` tells every other detached owner that a live child holds the
+    slot, so only the child's own release (when it is reaped) may return it;
     ``release`` is idempotent.
     """
 
     claimed: bool
+    pinned: bool
 
     def release(self) -> None:
         """Return the slot if it is still held."""
@@ -608,11 +611,21 @@ def _unregister(process: asyncio.subprocess.Process) -> None:
 
 
 async def _reap_eventually(process: asyncio.subprocess.Process) -> None:
-    """Own a leader that outlived the request-side deadline until it is reaped."""
+    """Own a leader that outlived the request-side deadline until it is reaped.
+
+    Cancellation never ends ownership of a live leader: the successor reaper
+    is registered synchronously before this task finishes, so the owner chain
+    (and any lease following it) continues until ``returncode`` is set.
+    """
     try:
         await process.wait()
     finally:
-        _unregister(process)
+        if process.returncode is None:
+            _reapers[process] = asyncio.create_task(
+                _reap_eventually(process), name=_REAPER_TASK
+            )
+        else:
+            _unregister(process)
 
 
 def _release_when_gone(process: asyncio.subprocess.Process, lease: SlotLease) -> None:
@@ -637,6 +650,7 @@ def _keep_lease_while_live(
     """Make a still-tracked child keep its caller's slot until it is reaped."""
     if lease is not None and process in _active:
         lease.claimed = True
+        lease.pinned = True
         _release_when_gone(process, lease)
 
 
@@ -680,7 +694,15 @@ async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) ->
             drainer.cancel()
         _close_stdout(process)
         if not handed_off:
-            _unregister(process)
+            if process.returncode is None:
+                # Cancelled mid-stop: still escalate, and keep ownership with a
+                # reaper rather than dropping a live leader.
+                _signal_group(process, signal.SIGKILL)
+                _reapers[process] = asyncio.create_task(
+                    _reap_eventually(process), name=_REAPER_TASK
+                )
+            else:
+                _unregister(process)
 
 
 async def _terminate(
@@ -729,13 +751,26 @@ async def _shielded(operation: Coroutine[Any, Any, None]) -> None:
         raise asyncio.CancelledError
 
 
-async def _close(process: asyncio.subprocess.Process, peer: _Peer | None) -> None:
+async def _close(
+    process: asyncio.subprocess.Process,
+    peer: _Peer | None,
+    lease: SlotLease | None = None,
+) -> None:
+    """Stop the child; its slot stays held until it is reaped.
+
+    A leader handed to the background reaper keeps ``lease`` (pinned) until it
+    is gone, so the caller finishing never frees capacity a live child owns.
+    """
+
     async def cleanup() -> None:
         try:
             await _terminate(process)
         finally:
-            if peer is not None:
-                await peer.stop()
+            try:
+                if peer is not None:
+                    await peer.stop()
+            finally:
+                _keep_lease_while_live(process, lease)
 
     await _shielded(cleanup())
 
@@ -760,20 +795,24 @@ async def _initialize(peer: _Peer) -> Handshake:
     return handshake
 
 
-async def probe(binary: str) -> bool:
+async def probe(binary: str, lease: SlotLease | None = None) -> bool:
     """Run a prompt-free ``initialize`` on a fresh child.
+
+    Args:
+        binary: ``agy`` executable.
+        lease: Slot held for the probe; it follows a child that outlives it.
 
     Returns:
         Whether the child started and passed the handshake checks.
     """
     try:
-        await _probe(binary)
+        await _probe(binary, lease)
     except Exception:  # ruff: ignore[blind-except]  # any failure means unhealthy
         return False
     return True
 
 
-async def _probe(binary: str) -> None:
+async def _probe(binary: str, lease: SlotLease | None) -> None:
     with tempfile.TemporaryDirectory(prefix="agsrv-agy-") as log_dir:
         process = await _spawn(binary, None, log_dir, sandbox=True)
         peer = _Peer(process)
@@ -781,7 +820,7 @@ async def _probe(binary: str) -> None:
             peer.start()
             await _initialize(peer)
         finally:
-            await _close(process, peer)
+            await _close(process, peer, lease)
 
 
 async def _cancel_turn(
@@ -855,6 +894,7 @@ async def run_agy(  # ruff: ignore[too-many-locals]
     binary: str,
     tmpdir: str,
     sandbox: bool = True,
+    lease: SlotLease | None = None,
 ) -> dict[str, Any]:
     """Run one fresh ACP turn on a dedicated ``agy acp`` child.
 
@@ -865,6 +905,7 @@ async def run_agy(  # ruff: ignore[too-many-locals]
         binary: ``agy`` executable.
         tmpdir: Private per-turn directory for ``TMPDIR`` and the ACP log.
         sandbox: Pass ``--sandbox`` to the child (default).
+        lease: Slot held for the turn; it follows a child that outlives it.
 
     Returns:
         The non-Claude result envelope.
@@ -942,7 +983,7 @@ async def run_agy(  # ruff: ignore[too-many-locals]
             },
         }
     finally:
-        await _close(process, peer)
+        await _close(process, peer, lease)
 
 
 def _consume(future: asyncio.Future[Any]) -> None:
@@ -1091,26 +1132,48 @@ async def _spawn_usage(binary: str) -> asyncio.subprocess.Process:
     return process
 
 
+def _settle_spawn(
+    spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease
+) -> None:
+    """Return ``lease`` only once the spawn definitively ends or its child is gone.
+
+    A pending spawn defers the decision to its completion; a failed or
+    cancelled one owns no child; a successful one whose child is still tracked
+    without an owner (the reclaimer died before cleanup) gets a fresh
+    reclaimer, so the slot follows the child in every case.
+    """
+    if not spawn.done():
+        spawn.add_done_callback(lambda _task: _settle_spawn(spawn, lease))
+        return
+    if spawn.cancelled() or spawn.exception() is not None:
+        lease.release()
+        return
+    process = spawn.result()
+    if process in _active and process not in _reapers:
+        reclaim = asyncio.create_task(_reclaim(spawn, lease))
+        _reclaims.add(reclaim)
+        reclaim.add_done_callback(_reclaims.discard)
+        return
+    _release_when_gone(process, lease)
+
+
 async def _reclaim(
     spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease | None
 ) -> None:
     """Take over a spawn whose request was cancelled and stop its child.
 
     The caller's slot follows the child: it is released only once the spawn
-    has failed (no child) or the leader is reaped, however this task ends.
+    has failed (no child) or the leader is reaped, however this task ends,
+    including its own cancellation before the process handle arrived.
     """
-    process: asyncio.subprocess.Process | None = None
     try:
-        process = await spawn
+        process = await asyncio.shield(spawn)
         await _terminate(process, drain=True)
     except Exception:  # ruff: ignore[blind-except]  # no child was started
         return
     finally:
         if lease is not None:
-            if process is None:
-                lease.release()
-            else:
-                _release_when_gone(process, lease)
+            _settle_spawn(spawn, lease)
 
 
 async def _stop_child(
