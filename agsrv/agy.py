@@ -1377,10 +1377,14 @@ async def shutdown() -> None:
     still running at the deadline keep their tracking and ownership. The
     active children are then stopped concurrently, so the whole call is
     bounded by ``(RECLAIM_BOUND_FACTOR + 3)`` graces plus one more only when
-    a reaper-owned leader is joined.
+    a reaper-owned leader is joined. Each owner is retained synchronously
+    during the snapshot and joined directly, so an owner that finishes and
+    unregisters first is never replaced by a second group sweep.
     """
     if _reclaims:
         await asyncio.wait(
             set(_reclaims), timeout=RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
         )
-    await asyncio.gather(*(_shielded(_terminate(process)) for process in list(_active)))
+    # No await between the snapshot and the owner lookups.
+    owners = [_ensure_owner(process, drain=False) for process in list(_active)]
+    await asyncio.gather(*(_shielded(_join_owner(owner)) for owner in owners))

@@ -3045,3 +3045,41 @@ async def test_closing_reaped_child_sweeps_its_group_exactly_once(
     await asyncio.sleep(0.1)
     assert sweeps == [process.pid]
     assert process not in agy._reapers
+
+
+@pytest.mark.asyncio
+async def test_shutdown_overlapping_cleanup_of_reaped_child_sweeps_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown retains each owner during its snapshot, not at join time.
+
+    A cleanup owner for an already-reaped child can finish and unregister
+    before shutdown's shielded task runs; a late lookup would start a second
+    owner and signal a possibly reused group ID again.
+    """
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "pass",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    await process.wait()
+    sweeps: list[int] = []
+    real_signal_group = agy._signal_group  # pyright: ignore[reportPrivateUsage]
+
+    def record(target: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+        if sig == signal.SIGKILL:
+            sweeps.append(target.pid)
+        real_signal_group(target, sig)
+
+    monkeypatch.setattr(agy, "_signal_group", record)
+    agy._active.add(process)
+    # A cleanup owner already exists (e.g. request cleanup) and is not yet run.
+    agy._ensure_owner(process, drain=False)  # pyright: ignore[reportPrivateUsage]
+    await agy.shutdown()
+    await asyncio.sleep(0.1)
+    assert sweeps == [process.pid]
+    assert process not in agy._active
+    assert process not in agy._reapers
