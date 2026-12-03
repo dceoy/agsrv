@@ -880,7 +880,7 @@ def test_query_success_and_discovery(
     assert agents["supports"] == {
         "sandbox": True,
         "network_access": False,
-        "rate_limits": False,
+        "rate_limits": True,
         "streaming": False,
     }
     response = client.post(
@@ -1419,3 +1419,169 @@ async def test_silent_turn_after_denials_is_permission_denied(fake: Fake) -> Non
 def test_guard_code(text: str | None, denials: int, expected: str | None) -> None:
     """Classify empty turns."""
     assert agy.guard_code(text, denials) == expected
+
+
+# --- Usage / rate limits ---------------------------------------------------------
+
+USAGE_RAW: dict[str, Any] = {
+    "status": "SUCCESS",
+    "command": {
+        "name": "usage",
+        "data": {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "id": "gemini-weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.25,
+                            "reset_time": "2026-12-08T19:02:11Z",
+                        },
+                        {
+                            "id": "gemini-5h",
+                            "window": "5h",
+                            "remaining_fraction": 1,
+                            "reset_time": "2026-12-03T11:02:11Z",
+                        },
+                        {"id": "x", "window": "daily", "remaining_fraction": 0.5},
+                        {"id": "y", "window": "weekly", "remaining_fraction": 1.5},
+                        {"id": "z", "window": "weekly", "remaining_fraction": True},
+                        {"id": "w", "remaining_fraction": 0.5},
+                        {"id": "v", "window": "weekly", "remaining_fraction": "0.5"},
+                        "junk",
+                    ],
+                },
+                {"name": 42, "buckets": "nope"},
+                "junk",
+                {
+                    "buckets": [
+                        {
+                            "window": "5h",
+                            "remaining_fraction": 0,
+                            "disabled": True,
+                            "reset_time": 7,
+                        }
+                    ]
+                },
+            ]
+        },
+    },
+}
+
+
+def test_parse_usage() -> None:
+    """Groups and buckets normalize; malformed entries are dropped."""
+    result = agy.parse_usage(USAGE_RAW)
+    assert result["available"] is True
+    assert result["raw"] == USAGE_RAW
+    gemini, unnamed, empty = result["groups"]
+    assert gemini["name"] == "Gemini Models"
+    assert gemini["seven_day"] == {
+        "used_percent": 75.0,
+        "remaining_fraction": 0.25,
+        "resets_at": "2026-12-08T19:02:11Z",
+        "disabled": False,
+    }
+    assert gemini["five_hour"]["used_percent"] == pytest.approx(0.0)
+    assert unnamed == {"name": None, "five_hour": None, "seven_day": None}
+    assert empty["five_hour"] == {
+        "used_percent": 100.0,
+        "remaining_fraction": 0.0,
+        "resets_at": None,
+        "disabled": True,
+    }
+    assert empty["seven_day"] is None
+
+
+def test_parse_usage_unavailable() -> None:
+    """Empty, failed and structurally wrong payloads are unavailable."""
+    for raw in (
+        {},
+        {"status": "FAILURE", "command": {"data": {"groups": []}}},
+        {"status": "SUCCESS"},
+        {"status": "SUCCESS", "command": "nope"},
+        {"status": "SUCCESS", "command": {"data": "nope"}},
+        {"status": "SUCCESS", "command": {"data": {"groups": "nope"}}},
+    ):
+        result = agy.parse_usage(raw)
+        assert result["available"] is False
+        assert result["groups"] == []
+    empty = agy.parse_usage({
+        "status": "SUCCESS",
+        "command": {"data": {"groups": [{"name": "x", "buckets": []}]}},
+    })
+    assert empty["available"] is False
+    assert empty["groups"] == [{"name": "x", "five_hour": None, "seven_day": None}]
+
+
+def _usage_binary(tmp_path: Path, body: str) -> str:
+    binary = tmp_path / "agy-usage"
+    binary.write_text(f"#!{sys.executable}\n{body}")
+    binary.chmod(0o700)
+    return str(binary)
+
+
+@pytest.mark.asyncio
+async def test_read_usage(tmp_path: Path) -> None:
+    """The usage child returns its envelope only on a clean JSON exit."""
+    payload = json.dumps(USAGE_RAW)
+    ok = _usage_binary(tmp_path, f"import sys; sys.stdout.write({payload!r})")
+    assert await agy.read_usage(ok) == USAGE_RAW
+    fail = _usage_binary(tmp_path, "import sys; sys.exit(3)")
+    assert await agy.read_usage(fail) == {}
+    junk = _usage_binary(tmp_path, "import sys; sys.stdout.write('not json')")
+    assert await agy.read_usage(junk) == {}
+    listing = _usage_binary(tmp_path, "import sys; sys.stdout.write('[1]')")
+    assert await agy.read_usage(listing) == {}
+    assert await agy.read_usage(str(tmp_path / "missing")) == {}
+
+
+def test_agy_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Usage endpoint reads windows, caches, and maps errors like Muse's."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    read = AsyncMock(return_value=USAGE_RAW)
+    monkeypatch.setattr(agy, "read_usage", read)
+    app = _app(tmp_path)
+    client = TestClient(app)
+    url = "/v1/agents/agy/rate-limits"
+    response = client.get(url, headers=HEADERS)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["available"] is True
+    assert body["groups"][0]["seven_day"]["used_percent"] == pytest.approx(75.0)
+    assert body["backend"] == USAGE_RAW
+    assert client.get(url, headers=HEADERS).json() == body
+    read.assert_awaited_once()
+    app.state.agy_usage_expires = 0
+    read.return_value = {}
+    assert client.get(url, headers=HEADERS).json()["available"] is False
+    app.state.agy_usage_expires = 0
+    read.side_effect = RuntimeError("error")
+    assert client.get(url, headers=HEADERS).status_code == 502
+    app.state.settings = replace(app.state.settings, agy_enabled=False)
+    assert client.get(url, headers=HEADERS).status_code == 503
+    app.state.settings = replace(app.state.settings, agy_enabled=True)
+    app.state.agy_healthy = False
+    assert client.get(url, headers=HEADERS).status_code == 503
+
+
+def test_agy_rate_limits_unhealthy_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed probe is 503 and a hanging read is 504."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=False))
+    app = _app(tmp_path)
+    client = TestClient(app)
+    url = "/v1/agents/agy/rate-limits"
+    assert client.get(url, headers=HEADERS).status_code == 503
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+
+    async def hang(_binary: str) -> dict[str, Any]:
+        await asyncio.sleep(60)
+        return {}
+
+    monkeypatch.setattr(agy, "read_usage", hang)
+    app.state.settings = replace(app.state.settings, max_timeout_seconds=0.05)
+    app.state.agy_probe_expires = 0
+    assert client.get(url, headers=HEADERS).status_code == 504

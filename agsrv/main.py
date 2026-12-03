@@ -62,6 +62,7 @@ DISCONNECT_POLL_INTERVAL = 0.1
 PROBE_TIMEOUT = 10.0
 MUSE_PROBE_TIMEOUT = 10.0
 AGY_PROBE_TTL = 30.0
+AGY_USAGE_TTL = 60.0
 
 # Keep detached Codex cleanup alive if the request task is cancelled.
 _pump_tasks: set[asyncio.Task[Any]] = set()
@@ -901,7 +902,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                 "supports": {
                     "sandbox": True,
                     "network_access": False,
-                    "rate_limits": False,
+                    "rate_limits": True,
                     "streaming": False,
                 },
             },
@@ -1088,7 +1089,58 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                 status.HTTP_502_BAD_GATEWAY, "Muse rate limits failed"
             ) from exc
 
-    _ = (health, info, agents, claude_rate_limits, rate_limits, muse_rate_limits)
+    @app.get(
+        "/v1/agents/agy/rate-limits",
+        dependencies=[Auth],
+        response_model=dict[str, Any],
+    )
+    async def agy_rate_limits(request: Request) -> dict[str, Any]:
+        settings: Settings = request.app.state.settings
+        if not settings.agy_enabled or (
+            time.monotonic() < app.state.agy_probe_expires and not app.state.agy_healthy
+        ):
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
+            )
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
+            async with asyncio.timeout(settings.max_timeout_seconds):
+                async with app.state.agy_usage_lock:
+                    if time.monotonic() < app.state.agy_usage_expires:
+                        return cast("dict[str, Any]", app.state.agy_usage)
+                    async with _semaphore_slot(app.state.agy_semaphore) as lease:
+                        if not await _agy_available(app, lease=lease):
+                            raise HTTPException(  # ruff: ignore[raise-within-try]
+                                status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "agy is disabled or unavailable",
+                            )
+                        raw = await agy.read_usage(settings.agy_bin)
+                        app.state.agy_usage = {
+                            **agy.parse_usage(raw),
+                            "backend": raw,
+                        }
+                        app.state.agy_usage_expires = time.monotonic() + AGY_USAGE_TTL
+                        return cast("dict[str, Any]", app.state.agy_usage)
+        except TimeoutError as exc:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT, "agy rate limits timed out"
+            ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("agy rate limits failed")
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "agy rate limits failed"
+            ) from exc
+
+    _ = (
+        health,
+        info,
+        agents,
+        claude_rate_limits,
+        rate_limits,
+        muse_rate_limits,
+        agy_rate_limits,
+    )
 
 
 def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, too-many-statements]
@@ -1329,6 +1381,9 @@ def create_app(
     app.state.agy_probe_lock = asyncio.Lock()
     app.state.agy_probe_expires = 0.0
     app.state.agy_healthy = False
+    app.state.agy_usage_lock = asyncio.Lock()
+    app.state.agy_usage_expires = 0.0
+    app.state.agy_usage = {}
     app.state.jobs = JobManager(app)
     _add_meta_routes(app, settings)
     _add_query_routes(app)

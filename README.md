@@ -20,6 +20,7 @@ disconnect, and retrieve the result later.
 | GET    | `/v1/agents/claude/rate-limits` | yes | Claude subscription quota |
 | GET    | `/v1/agents/codex/rate-limits` | yes | Codex account limits              |
 | GET    | `/v1/agents/muse/rate-limits` | yes | Muse subscription usage |
+| GET    | `/v1/agents/agy/rate-limits` | yes | Antigravity account quota        |
 | POST   | `/v1/query`        | yes  | Run one agent query, return the result |
 | POST   | `/v1/jobs`        | yes  | Submit a durable asynchronous job (202)  |
 | GET    | `/v1/jobs`        | yes  | List your jobs (`?status=`, `?limit=`)   |
@@ -317,9 +318,11 @@ cached probe expired).
 
 Each agent also has a rate-limits route (see the endpoints table): Claude's
 returns the local `/usage` result, Codex's the typed
-`account/rateLimits/read` response, and Muse's an active `usage/refresh` request, all without a model turn. Muse's
+`account/rateLimits/read` response, Muse's an active `usage/refresh` request, and agy's the local `agy usage --json` result, all without a model turn. Muse's
 request uses an experimental host API; if it fails or has no usable windows,
-the route returns `available: false`. See
+the route returns `available: false`. The agy route requires agy 1.5.22+
+(the first release with the `usage` subcommand); older binaries likewise
+return `available: false`. See
 [docs/api/rest-api.md](docs/api/rest-api.md) for the exact response shapes and
 the precise health definitions.
 

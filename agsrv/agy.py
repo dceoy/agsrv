@@ -38,6 +38,7 @@ import signal
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -56,6 +57,7 @@ RECORDED_AGENT_VERSION = "1.5.18"
 # Session capabilities this adapter uses on every turn.
 REQUIRED_SESSION_CAPABILITIES: tuple[str, ...] = ("close",)
 ACP_SUBCOMMAND = "acp"
+USAGE_SUBCOMMAND = "usage"
 LOG_FILE_NAME = "agy-acp.log"
 SANDBOX_ARG = "--sandbox"
 TRANSPORT = "acp-stdio"
@@ -809,6 +811,144 @@ async def run_agy(  # ruff: ignore[too-many-locals]
 def _consume(future: asyncio.Future[Any]) -> None:
     with contextlib.suppress(asyncio.CancelledError, Exception):
         future.result()
+
+
+_USAGE_WINDOWS = {"5h": "five_hour", "weekly": "seven_day"}
+
+
+def _usage_bucket(bucket: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Normalize one ``agy usage`` bucket, or reject it as unusable.
+
+    Args:
+        bucket: One entry of a group's ``buckets`` list.
+
+    Returns:
+        The target window name and its normalized values, or ``None`` when
+        the bucket carries no usable window or remaining fraction.
+    """
+    window = bucket.get("window")
+    target = _USAGE_WINDOWS.get(window) if isinstance(window, str) else None
+    remaining = bucket.get("remaining_fraction")
+    if (
+        target is None
+        or isinstance(remaining, bool)
+        or not isinstance(remaining, int | float)
+        or not 0 <= remaining <= 1
+    ):
+        return None
+    reset = bucket.get("reset_time")
+    return target, {
+        "used_percent": round((1 - float(remaining)) * 100, 2),
+        "remaining_fraction": float(remaining),
+        "resets_at": reset if isinstance(reset, str) else None,
+        "disabled": bucket.get("disabled") is True,
+    }
+
+
+def _usage_group(group: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one ``agy usage`` group into its two windows.
+
+    Args:
+        group: One entry of the payload's ``groups`` list.
+
+    Returns:
+        The group name (or ``None``) with its ``five_hour`` and
+        ``seven_day`` windows (each ``None`` when unusable).
+    """
+    windows: dict[str, Any] = {"five_hour": None, "seven_day": None}
+    buckets = group.get("buckets")
+    if isinstance(buckets, list):
+        for bucket in cast("list[object]", buckets):
+            if isinstance(bucket, dict):
+                parsed = _usage_bucket(cast("dict[str, Any]", bucket))
+                if parsed is not None:
+                    windows[parsed[0]] = parsed[1]
+    name = group.get("name")
+    return {"name": name if isinstance(name, str) else None, **windows}
+
+
+def parse_usage(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize the ``agy usage --json`` envelope.
+
+    The CLI (agy 1.5.22+) reports quota as groups of buckets under
+    ``command.data.groups``; each bucket gives a ``remaining_fraction``
+    rather than a used percentage. Anything malformed is dropped, so a
+    payload without usable buckets yields ``available: false``.
+
+    Args:
+        raw: Parsed JSON envelope, or an empty dict when the read failed.
+
+    Returns:
+        Normalized per-group windows, availability, the original payload
+        and the fetch time.
+    """
+    groups: list[dict[str, Any]] = []
+    command = raw.get("command")
+    data = (
+        cast("dict[str, Any]", command).get("data")
+        if isinstance(command, dict)
+        else None
+    )
+    raw_groups = (
+        cast("dict[str, Any]", data).get("groups") if isinstance(data, dict) else None
+    )
+    if raw.get("status") == "SUCCESS" and isinstance(raw_groups, list):
+        groups = [
+            _usage_group(cast("dict[str, Any]", group))
+            for group in cast("list[object]", raw_groups)
+            if isinstance(group, dict)
+        ]
+    return {
+        "available": any(
+            window is not None
+            for group in groups
+            for window in (group["five_hour"], group["seven_day"])
+        ),
+        "groups": groups,
+        "raw": raw,
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+
+
+async def read_usage(binary: str) -> dict[str, Any]:
+    """Run ``agy usage --json`` once and return its parsed envelope.
+
+    The child inherits the real HOME and the same denied-environment
+    filtering as ACP turns, so the official runtime's personal login is
+    used. Binaries older than 1.5.22 have no ``usage`` subcommand and
+    fail closed here.
+
+    Args:
+        binary: ``agy`` executable.
+
+    Returns:
+        The parsed envelope, or an empty dict on spawn failure, a
+        non-zero exit, or unparseable output.
+    """
+    try:
+        process = await asyncio.create_subprocess_exec(
+            binary,
+            USAGE_SUBCOMMAND,
+            "--json",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=child_env(None),
+            start_new_session=True,
+        )
+    except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
+        return {}
+    _active.add(process)
+    try:
+        stdout, _ = await process.communicate()
+    finally:
+        _active.discard(process)
+    if process.returncode != 0:
+        return {}
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        return {}
+    return cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else {}
 
 
 async def shutdown() -> None:
