@@ -16,7 +16,7 @@ import time
 from collections import UserDict
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -27,6 +27,9 @@ from agsrv import agy, main, sandbox
 from agsrv.config import Settings
 from agsrv.main import create_app
 from agsrv.schemas import AgyQueryRequest
+
+if TYPE_CHECKING:
+    from collections.abc import Coroutine
 
 FAKE = Path(__file__).with_name("fake_agy.py")
 HEADERS = {"Authorization": "Bearer key"}
@@ -791,6 +794,10 @@ async def test_terminate_already_exited_process(tmp_path: Path) -> None:
     assert process not in agy._active
 
 
+def _no_owner(*_args: object, **_kwargs: object) -> None:
+    """Stand-in for ``_ensure_owner`` when the process is a placeholder object."""
+
+
 @pytest.mark.asyncio
 async def test_close_finishes_cleanup_when_cancelled(
     monkeypatch: pytest.MonkeyPatch,
@@ -803,6 +810,7 @@ async def test_close_finishes_cleanup_when_cancelled(
         finished.set()
 
     monkeypatch.setattr(agy, "_terminate", slow_terminate)
+    monkeypatch.setattr(agy, "_ensure_owner", _no_owner)  # fake process
     task = asyncio.create_task(agy._close(object(), None))  # pyright: ignore[reportArgumentType]
     await asyncio.sleep(0)
     task.cancel()
@@ -2892,3 +2900,111 @@ async def test_cleanup_owner_cancelled_before_first_step_after_leader_exit(
     assert len(registry.cancelled) == 1
     assert not registry
     assert process not in agy._active
+
+
+def _cancel_shielded_before_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every ``_shielded`` task get cancelled before its first step."""
+
+    async def shielded(operation: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(operation)
+        task.cancel()  # the body (and its finally) never runs
+        await asyncio.gather(task, return_exceptions=True)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(agy, "_shielded", shielded)
+
+
+async def _stop_via(
+    entry: str, process: asyncio.subprocess.Process, lease: main._SlotLease
+) -> None:
+    if entry == "usage":
+        await agy._stop_child(process, lease)
+    else:
+        await agy._close(process, None, lease)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["usage", "close"])
+async def test_shielded_cleanup_cancelled_before_start_keeps_slot_for_live_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """The owner exists before the shielded task, so the slot follows the child."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    semaphore, lease = await _locked_lease()
+    agy._active.add(process)
+    _cancel_shielded_before_start(monkeypatch)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _stop_via(entry, process, lease)
+        await asyncio.sleep(1)  # past the three-grace hand-off to a reaper
+        assert process.returncode is None
+        assert process in agy._active
+        assert semaphore.locked()
+        os.kill(process.pid, signal.SIGKILL)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert process not in agy._active
+        assert not agy._reapers
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
+        await process.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["usage", "close"])
+async def test_shielded_cleanup_cancelled_before_start_still_reaps_child(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """A cleanup task that never ran still ends with the child stopped."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.5)
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; print('up', flush=True); time.sleep(60)",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert process.stdout is not None
+    await process.stdout.readline()
+    semaphore, lease = await _locked_lease()
+    agy._active.add(process)
+    _cancel_shielded_before_start(monkeypatch)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _stop_via(entry, process, lease)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert process.returncode is not None
+        assert process not in agy._active
+        assert not agy._reapers
+    finally:
+        _kill_quietly(process.pid)
+        await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_reclaimer_cancelled_before_first_step_without_lease_reaps_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lease-less caller's child still gets a cleanup owner."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    monkeypatch.setattr(agy, "_reclaims", _CancelOnAdd())
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    task = asyncio.create_task(agy.read_usage(binary))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        for _ in range(200):
+            if _pid_gone(pids[0]) and not agy._active:
+                break
+            await asyncio.sleep(0.05)
+        assert _pid_gone(pids[0])
+        assert not agy._active
+        assert not agy._reapers
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()

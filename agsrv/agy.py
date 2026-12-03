@@ -757,6 +757,26 @@ async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) ->
                 _unregister(process)
 
 
+def _ensure_owner(
+    process: asyncio.subprocess.Process, *, drain: bool
+) -> asyncio.Task[None]:
+    """Return the process's single owner, registering a cleanup owner if none.
+
+    Synchronous, so callers that run ``_terminate`` inside a separate task
+    (``_shielded``) call it first: the owner then exists even if that task is
+    cancelled before its first step.
+
+    Returns:
+        The registered owner or reaper task.
+    """
+    owner = _reapers.get(process)
+    if owner is None:
+        owner = _register_owner(
+            process, asyncio.create_task(_cleanup_owner(process, drain=drain))
+        )
+    return owner
+
+
 async def _terminate(
     process: asyncio.subprocess.Process, *, drain: bool = False
 ) -> None:
@@ -775,11 +795,7 @@ async def _terminate(
     graces. A leader still unreaped then is handed to a background reaper
     that keeps it in ``_active`` until it exits.
     """
-    owner = _reapers.get(process)
-    if owner is None:
-        owner = _register_owner(
-            process, asyncio.create_task(_cleanup_owner(process, drain=drain))
-        )
+    owner = _ensure_owner(process, drain=drain)
     # The cleanup owner is self-bounded; only the long-lived reaper needs a cap.
     bound = TERMINATE_GRACE_SECONDS if owner.get_name() == _REAPER_TASK else None
     with contextlib.suppress(TimeoutError):
@@ -819,13 +835,16 @@ async def _close(
         try:
             await _terminate(process)
         finally:
-            try:
-                if peer is not None:
-                    await peer.stop()
-            finally:
-                _keep_lease_while_live(process, lease)
+            if peer is not None:
+                await peer.stop()
 
-    await _shielded(cleanup())
+    # Owner and lease hand-off are settled by this caller, not the shielded
+    # task, so a task cancelled before its first step cannot skip them.
+    _ensure_owner(process, drain=False)
+    try:
+        await _shielded(cleanup())
+    finally:
+        _keep_lease_while_live(process, lease)
 
 
 async def _initialize(peer: _Peer) -> Handshake:
@@ -1186,9 +1205,9 @@ async def _spawn_usage(binary: str) -> asyncio.subprocess.Process:
 
 
 def _settle_spawn(
-    spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease
+    spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease | None
 ) -> None:
-    """Return ``lease`` only once the spawn definitively ends or its child is gone.
+    """Settle a spawn; return any ``lease`` once it ends or its child is gone.
 
     A pending spawn defers the decision to its completion; a failed or
     cancelled one owns no child; a successful one whose child is still tracked
@@ -1199,19 +1218,21 @@ def _settle_spawn(
         spawn.add_done_callback(lambda _task: _settle_spawn(spawn, lease))
         return
     if spawn.cancelled() or spawn.exception() is not None:
-        lease.release()
+        if lease is not None:
+            lease.release()
         return
     process = spawn.result()
     if process in _active and process not in _reapers:
         _start_reclaim(spawn, lease)
         return
-    _release_when_gone(process, lease)
+    if lease is not None:
+        _release_when_gone(process, lease)
 
 
 def _start_reclaim(
     spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease | None
 ) -> asyncio.Task[None]:
-    """Start a tracked reclaimer whose completion always settles the lease.
+    """Start a tracked reclaimer whose completion always settles the spawn.
 
     The settle runs as a done-callback registered here, so it also fires when
     the reclaimer is cancelled before its first step and its body (with any
@@ -1225,8 +1246,7 @@ def _start_reclaim(
     reclaim = asyncio.create_task(_reclaim(spawn))
     _reclaims.add(reclaim)
     reclaim.add_done_callback(_reclaims.discard)
-    if lease is not None:
-        reclaim.add_done_callback(lambda _task: _settle_spawn(spawn, lease))
+    reclaim.add_done_callback(lambda _task: _settle_spawn(spawn, lease))
     return reclaim
 
 
@@ -1247,6 +1267,9 @@ async def _stop_child(
     process: asyncio.subprocess.Process, lease: SlotLease | None
 ) -> None:
     """Run the bounded group cleanup, then pass the slot to a surviving owner."""
+    # Register the owner before the shielded task exists: if that task is
+    # cancelled before its first step, the owner still runs the cleanup.
+    _ensure_owner(process, drain=True)
     try:
         await _shielded(_terminate(process, drain=True))
     finally:
