@@ -1464,6 +1464,16 @@ USAGE_RAW: dict[str, Any] = {
                         }
                     ]
                 },
+                {
+                    "name": "Stale",
+                    "buckets": [
+                        {
+                            "window": "5h",
+                            "remaining_fraction": 0.5,
+                            "reset_time": "unknown",
+                        }
+                    ],
+                },
             ]
         },
     },
@@ -1475,7 +1485,7 @@ def test_parse_usage() -> None:
     result = agy.parse_usage(USAGE_RAW)
     assert result["available"] is True
     assert result["raw"] == USAGE_RAW
-    gemini, unnamed, empty = result["groups"]
+    gemini, unnamed, empty, stale = result["groups"]
     assert gemini["name"] == "Gemini Models"
     assert gemini["seven_day"] == {
         "used_percent": 75.0,
@@ -1492,18 +1502,25 @@ def test_parse_usage() -> None:
         "disabled": True,
     }
     assert empty["seven_day"] is None
+    assert stale["five_hour"] == {
+        "used_percent": 50.0,
+        "remaining_fraction": 0.5,
+        "resets_at": None,
+        "disabled": False,
+    }
 
 
 def test_parse_usage_unavailable() -> None:
     """Empty, failed and structurally wrong payloads are unavailable."""
-    for raw in (
+    payloads: list[dict[str, Any]] = [
         {},
         {"status": "FAILURE", "command": {"data": {"groups": []}}},
         {"status": "SUCCESS"},
         {"status": "SUCCESS", "command": "nope"},
         {"status": "SUCCESS", "command": {"data": "nope"}},
         {"status": "SUCCESS", "command": {"data": {"groups": "nope"}}},
-    ):
+    ]
+    for raw in payloads:
         result = agy.parse_usage(raw)
         assert result["available"] is False
         assert result["groups"] == []
@@ -1535,6 +1552,80 @@ async def test_read_usage(tmp_path: Path) -> None:
     listing = _usage_binary(tmp_path, "import sys; sys.stdout.write('[1]')")
     assert await agy.read_usage(listing) == {}
     assert await agy.read_usage(str(tmp_path / "missing")) == {}
+
+
+def _sleeping_usage_binary(tmp_path: Path) -> tuple[str, Path]:
+    pid_file = tmp_path / "usage.pid"
+    binary = _usage_binary(
+        tmp_path,
+        f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+    )
+    return binary, pid_file
+
+
+def _pid_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _read_pid(pid_file: Path) -> int | None:
+    if pid_file.exists():
+        text = pid_file.read_text(encoding="utf-8")
+        return int(text) if text else None
+    return None
+
+
+async def _wait_for_pid(pid_file: Path) -> int:
+    for _ in range(200):
+        pid = await asyncio.to_thread(_read_pid, pid_file)
+        if pid is not None:
+            return pid
+        await asyncio.sleep(0.05)
+    msg = "usage child never started"
+    raise AssertionError(msg)
+
+
+@pytest.mark.asyncio
+async def test_read_usage_cancel_reaps_child(tmp_path: Path) -> None:
+    """Cancelling read_usage terminates and reaps the real child."""
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    task = asyncio.create_task(agy.read_usage(binary))
+    pid = await _wait_for_pid(pid_file)
+    assert len(agy._active) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _pid_gone(pid)
+    assert not agy._active
+
+
+def test_agy_rate_limits_timeout_reaps_child_and_frees_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A route timeout kills the real usage child and the slot is reusable."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    app = _app(tmp_path)
+    app.state.settings = replace(
+        app.state.settings, agy_bin=binary, max_timeout_seconds=1.0
+    )
+    client = TestClient(app)
+    url = "/v1/agents/agy/rate-limits"
+    assert client.get(url, headers=HEADERS).status_code == 504
+    pid = _read_pid(pid_file)
+    assert pid is not None
+    assert _pid_gone(pid)
+    assert not agy._active
+    payload = json.dumps(USAGE_RAW)
+    app.state.settings = replace(
+        app.state.settings,
+        agy_bin=_usage_binary(tmp_path, f"import sys; sys.stdout.write({payload!r})"),
+    )
+    assert client.get(url, headers=HEADERS).status_code == 200
 
 
 def test_agy_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

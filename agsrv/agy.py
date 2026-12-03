@@ -816,6 +816,17 @@ def _consume(future: asyncio.Future[Any]) -> None:
 _USAGE_WINDOWS = {"5h": "five_hour", "weekly": "seven_day"}
 
 
+def _iso_timestamp(value: object) -> str | None:
+    """Return ``value`` only when it is an ISO 8601 timestamp string."""
+    if not isinstance(value, str):
+        return None
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
+
+
 def _usage_bucket(bucket: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Normalize one ``agy usage`` bucket, or reject it as unusable.
 
@@ -840,7 +851,7 @@ def _usage_bucket(bucket: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     return target, {
         "used_percent": round((1 - float(remaining)) * 100, 2),
         "remaining_fraction": float(remaining),
-        "resets_at": reset if isinstance(reset, str) else None,
+        "resets_at": _iso_timestamp(reset),
         "disabled": bucket.get("disabled") is True,
     }
 
@@ -940,6 +951,11 @@ async def read_usage(binary: str) -> dict[str, Any]:
     _active.add(process)
     try:
         stdout, _ = await process.communicate()
+    except BaseException:
+        # Cancelled (route deadline) or failed: stop and reap the whole
+        # group while it is still tracked, so no orphan outlives its slot.
+        await _shielded(_terminate(process))
+        raise
     finally:
         _active.discard(process)
     if process.returncode != 0:
