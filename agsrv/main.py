@@ -1114,12 +1114,14 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                                 status.HTTP_503_SERVICE_UNAVAILABLE,
                                 "agy is disabled or unavailable",
                             )
-                        raw = await agy.read_usage(settings.agy_bin)
+                        raw = await agy.read_usage(settings.agy_bin, lease=lease)
                         usage = {**agy.parse_usage(raw), "backend": raw}
                         try:
-                            # Same serializer the framework applies to the
-                            # response: never cache what it cannot encode.
-                            _USAGE_RESPONSE.dump_python(usage, mode="json")
+                            # Encode to the actual JSON bytes (not just JSON-mode
+                            # Python objects, which accept lone surrogates the
+                            # response encoder rejects): never cache what the
+                            # framework cannot send.
+                            _USAGE_RESPONSE.dump_json(usage)
                         except Exception:  # ruff: ignore[blind-except]  # fail closed
                             empty: dict[str, Any] = {}
                             usage = {**agy.parse_usage(empty), "backend": empty}

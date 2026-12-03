@@ -11,6 +11,7 @@ import os
 import pwd
 import signal
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -1811,7 +1812,7 @@ def test_agy_rate_limits_unhealthy_and_timeout(
     assert client.get(url, headers=HEADERS).status_code == 503
     monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
 
-    async def hang(_binary: str) -> dict[str, Any]:
+    async def hang(_binary: str, **_kwargs: object) -> dict[str, Any]:
         await asyncio.sleep(60)
         return {}
 
@@ -2149,3 +2150,389 @@ def test_agy_rate_limits_unserializable_envelope_is_unavailable(
     second = client.get(url, headers=HEADERS)
     assert second.status_code == 200
     assert second.json() == first.json()
+
+
+def test_agy_rate_limits_lone_surrogate_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An envelope the response encoder rejects is neither a 500 nor cached."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    binary = _usage_binary(
+        tmp_path, 'import sys; sys.stdout.write(r\'{"message":"\\ud800"}\')'
+    )
+    app = _app(tmp_path)
+    app.state.settings = replace(app.state.settings, agy_bin=binary)
+    client = TestClient(app, raise_server_exceptions=False)
+    url = "/v1/agents/agy/rate-limits"
+    first = client.get(url, headers=HEADERS)
+    assert first.status_code == 200
+    assert first.json()["available"] is False
+    second = client.get(url, headers=HEADERS)
+    assert second.status_code == 200
+    assert second.json() == first.json()
+
+
+def _counting_sleeper(tmp_path: Path) -> tuple[str, Path]:
+    """A usage CLI that records each start (its pid) and then hangs."""
+    starts = tmp_path / "starts.log"
+    binary = _usage_binary(
+        tmp_path,
+        f"import os, time\nopen({str(starts)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+        "time.sleep(60)\n",
+    )
+    return binary, starts
+
+
+def _started(starts: Path) -> list[int]:
+    if not starts.exists():
+        return []
+    return [int(line) for line in starts.read_text(encoding="utf-8").split()]
+
+
+def _ok_binary(tmp_path: Path) -> str:
+    payload = json.dumps(USAGE_RAW)
+    return _usage_binary(tmp_path, f"import sys; sys.stdout.write({payload!r})")
+
+
+def _succeeds_eventually(client: TestClient, url: str) -> int:
+    status = 0
+    for _ in range(100):
+        status = client.get(url, headers=HEADERS).status_code
+        if status == 200:
+            break
+        time.sleep(0.05)
+    return status
+
+
+def test_agy_rate_limits_slot_follows_unreaped_leader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No second child starts while the first request's leader is unreaped."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    binary, starts = _counting_sleeper(tmp_path)
+    app = _app(tmp_path, agy_max_concurrency=1)
+    app.state.settings = replace(
+        app.state.settings, agy_bin=binary, max_timeout_seconds=1.0
+    )
+    url = "/v1/agents/agy/rate-limits"
+    try:
+        with TestClient(app) as client:
+            assert client.get(url, headers=HEADERS).status_code == 504
+            (pid,) = _started(starts)
+            assert not _pid_gone(pid)
+            assert client.get(url, headers=HEADERS).status_code == 429
+            assert _started(starts) == [pid]
+            os.kill(pid, signal.SIGKILL)
+            app.state.settings = replace(
+                app.state.settings, agy_bin=_ok_binary(tmp_path)
+            )
+            assert _succeeds_eventually(client, url) == 200
+            assert not agy._active
+    finally:
+        for pid in _started(starts):
+            _kill_quietly(pid)
+
+
+def test_agy_rate_limits_slot_follows_pending_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No second child starts while the first request's spawn is still pending."""
+    monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.2)
+    gate = threading.Event()
+    pids: list[int] = []
+    real = asyncio.create_subprocess_exec
+
+    async def gated(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        process = await real(*args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        pids.append(process.pid)
+        for _ in range(500):
+            if gate.is_set():
+                break
+            await asyncio.sleep(0.02)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", gated)
+    binary, _ = _sleeping_usage_binary(tmp_path)
+    app = _app(tmp_path, agy_max_concurrency=1)
+    app.state.settings = replace(
+        app.state.settings, agy_bin=binary, max_timeout_seconds=0.5
+    )
+    url = "/v1/agents/agy/rate-limits"
+    try:
+        with TestClient(app) as client:
+            assert client.get(url, headers=HEADERS).status_code == 504
+            assert len(pids) == 1
+            assert client.get(url, headers=HEADERS).status_code == 429
+            assert len(pids) == 1
+            gate.set()
+            app.state.settings = replace(
+                app.state.settings, agy_bin=_ok_binary(tmp_path)
+            )
+            assert _succeeds_eventually(client, url) == 200
+            assert len(pids) >= 2
+            assert _pid_gone(pids[0])
+    finally:
+        gate.set()
+        for pid in pids:
+            _kill_quietly(pid)
+
+
+async def _locked_lease() -> tuple[asyncio.Semaphore, main._SlotLease]:
+    semaphore = asyncio.Semaphore(1)
+    await semaphore.acquire()
+    return semaphore, main._SlotLease(semaphore)
+
+
+async def _until_free(semaphore: asyncio.Semaphore) -> None:
+    for _ in range(200):
+        if not semaphore.locked():
+            return
+        await asyncio.sleep(0.05)
+    msg = "slot never released"
+    raise AssertionError(msg)
+
+
+@pytest.mark.asyncio
+async def test_read_usage_keeps_lease_through_double_cancel_until_spawn_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second cancellation cannot return the slot while the spawn is pending."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    semaphore, lease = await _locked_lease()
+    task = asyncio.create_task(agy.read_usage(binary, lease))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()  # ends the reclaim wait early
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert lease.claimed
+        assert semaphore.locked()
+        release.set()
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert _pid_gone(pids[0])
+        assert not agy._active
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_read_usage_releases_lease_when_spawn_fails_after_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The slot returns when the pending spawn turns out to own no child."""
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch, fail=True)
+    semaphore, lease = await _locked_lease()
+    task = asyncio.create_task(agy.read_usage(binary, lease))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        assert semaphore.locked() or not lease.claimed
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert lease.claimed
+        await asyncio.wait_for(_until_free(semaphore), 10)
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_read_usage_releases_lease_when_reclaimer_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled reclaimer never leaks the slot."""
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    semaphore, lease = await _locked_lease()
+    task = asyncio.create_task(agy.read_usage(binary, lease))
+    try:
+        await _wait_for_pid(pid_file)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        for reclaim in list(agy._reclaims):
+            reclaim.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+    finally:
+        _kill_quietly(pids[0] if pids else None)
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_read_usage_lease_follows_reaper_until_leader_is_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The slot is held through the reaper hand-off and freed on reaping."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.2)
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    semaphore, lease = await _locked_lease()
+    task = asyncio.create_task(agy.read_usage(binary, lease))
+    pid = await _wait_for_pid(pid_file)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    try:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert lease.claimed
+        assert semaphore.locked()
+        (process,) = agy._active
+        reaper = agy._reapers[process]
+        _kill_quietly(pid)
+        await asyncio.wait_for(reaper, 10)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+    finally:
+        _kill_quietly(pid)
+
+
+@pytest.mark.asyncio
+async def test_lease_follows_owner_into_reaper_and_survives_reaper_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lease attached to a cleanup owner moves on to the reaper it creates."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    semaphore, lease = await _locked_lease()
+    agy._active.add(process)
+    terminating = asyncio.create_task(agy._terminate(process, drain=True))
+    try:
+        await asyncio.sleep(0.05)  # the owner is inside its first grace
+        agy._release_when_gone(process, lease)
+        await asyncio.wait_for(terminating, 10)
+        await asyncio.sleep(0.05)
+        assert semaphore.locked()  # the owner ended, the reaper took over
+        reaper = agy._reapers[process]
+        reaper.cancel()
+        await asyncio.gather(reaper, return_exceptions=True)
+        await asyncio.wait_for(_until_free(semaphore), 10)
+        assert process not in agy._active
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+        await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_reclaim_deadline_is_shared_by_stalled_handoffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two stalled spawns share one deadline and keep their ownership."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    binary, _ = _sleeping_usage_binary(tmp_path)
+    release, pids = _slow_spawn(monkeypatch)
+    tasks = [asyncio.create_task(agy.read_usage(binary)) for _ in range(2)]
+    try:
+        for _ in range(500):
+            if len(pids) == 2:
+                break
+            await asyncio.sleep(0.02)
+        for task in tasks:
+            task.cancel()
+        await asyncio.sleep(0.05)
+        assert len(agy._reclaims) == 2
+        pending = set(agy._reclaims)
+        started = time.monotonic()
+        await asyncio.wait_for(agy.shutdown(), 10)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5 * 4 * 0.3
+        assert elapsed >= 4 * 0.3 * 0.9
+        assert agy._reclaims == pending  # still tracked, not cancelled
+        assert not any(reclaim.done() for reclaim in pending)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*pending), 10)
+        assert all(_pid_gone(pid) for pid in pids)
+        assert not agy._active
+    finally:
+        for pid in pids:
+            _kill_quietly(pid)
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_active_children_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stuck children are stopped under one shared bound, not one after another."""
+    first = await _stuck_leader(tmp_path, monkeypatch)
+    second = await _stuck_leader(tmp_path, monkeypatch)
+    agy._active.update({first, second})
+    reapers: list[asyncio.Task[None]] = []
+    try:
+        started = time.monotonic()
+        await asyncio.wait_for(agy.shutdown(), 10)
+        assert time.monotonic() - started < 0.65  # one 0.4s stop, not two
+        reapers.extend(agy._reapers.values())
+        assert len(reapers) == 2
+    finally:
+        os.kill(first.pid, signal.SIGKILL)
+        os.kill(second.pid, signal.SIGKILL)
+        await asyncio.wait_for(asyncio.gather(*reapers), 10)
+    assert not agy._active
+
+
+def _helper_usage_binary(tmp_path: Path, exit_code: int) -> tuple[str, Path]:
+    """A usage CLI that leaves a same-group helper (stdio closed) and exits."""
+    helper_file = tmp_path / "helper.pid"
+    body = (
+        "import subprocess, sys, time\n"
+        "helper = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL)\n"
+        f"open({str(helper_file)!r}, 'w').write(str(helper.pid))\n"
+        f"sys.stdout.write({json.dumps(json.dumps(USAGE_RAW))})\n"
+        f"sys.exit({exit_code})\n"
+    )
+    return _usage_binary(tmp_path, body), helper_file
+
+
+def _helper_gone(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] == "Z"  # a zombie is already dead
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exit_code", "expected"), [(0, USAGE_RAW), (3, {})])
+async def test_read_usage_ordinary_exit_stops_same_group_helper(
+    tmp_path: Path, exit_code: int, expected: dict[str, Any]
+) -> None:
+    """A helper left in the CLI's group dies with the request, not at shutdown."""
+    binary, helper_file = _helper_usage_binary(tmp_path, exit_code)
+    helper_pid = None
+    try:
+        assert await asyncio.wait_for(agy.read_usage(binary), 10) == expected
+        helper_pid = _read_pid(helper_file)
+        assert helper_pid is not None
+        for _ in range(100):
+            if _helper_gone(helper_pid):
+                break
+            await asyncio.sleep(0.05)
+        assert _helper_gone(helper_pid)
+        assert not agy._active
+        assert not agy._reapers
+    finally:
+        _kill_quietly(helper_pid or _read_pid(helper_file))
+
+
+@pytest.mark.asyncio
+async def test_read_usage_ordinary_exit_without_helpers_skips_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an empty group the exit path starts no cleanup owner at all."""
+    terminate = AsyncMock()
+    monkeypatch.setattr(agy, "_terminate", terminate)
+    assert await agy.read_usage(_ok_binary(tmp_path)) == USAGE_RAW
+    terminate.assert_not_called()
+    assert not agy._active

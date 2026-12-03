@@ -40,7 +40,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from agsrv.idle import touch
 from agsrv.sandbox import SANDBOX_DENIED_ENV_VARS
@@ -99,6 +99,19 @@ _active: set[asyncio.subprocess.Process] = set()
 _reapers: dict[asyncio.subprocess.Process, asyncio.Task[None]] = {}
 _reclaims: set[asyncio.Task[None]] = set()
 last_agent_version: str | None = None
+
+
+class SlotLease(Protocol):
+    """A concurrency slot the caller holds and a detached owner may take over.
+
+    ``claimed`` tells the caller the slot is no longer its to release;
+    ``release`` is idempotent.
+    """
+
+    claimed: bool
+
+    def release(self) -> None:
+        """Return the slot if it is still held."""
 
 
 class AgyError(Exception):
@@ -602,6 +615,31 @@ async def _reap_eventually(process: asyncio.subprocess.Process) -> None:
         _unregister(process)
 
 
+def _release_when_gone(process: asyncio.subprocess.Process, lease: SlotLease) -> None:
+    """Release ``lease`` once no cleanup owner or reaper tracks ``process``.
+
+    Follows the owner chain: a cleanup owner that hands an unreapable leader
+    to a reaper is replaced in ``_reapers`` before its own task completes, so
+    the callback re-checks and attaches to the reaper. Every ending of the
+    owner (success, hand-off, cancellation) fires the callback, so the lease
+    cannot leak.
+    """
+    owner = _reapers.get(process)
+    if owner is None:
+        lease.release()
+        return
+    owner.add_done_callback(lambda _task: _release_when_gone(process, lease))
+
+
+def _keep_lease_while_live(
+    process: asyncio.subprocess.Process, lease: SlotLease | None
+) -> None:
+    """Make a still-tracked child keep its caller's slot until it is reaped."""
+    if lease is not None and process in _active:
+        lease.claimed = True
+        _release_when_gone(process, lease)
+
+
 async def _cleanup_owner(process: asyncio.subprocess.Process, *, drain: bool) -> None:
     """Run the bounded stop sequence; hand an unreapable leader to a reaper.
 
@@ -1053,16 +1091,51 @@ async def _spawn_usage(binary: str) -> asyncio.subprocess.Process:
     return process
 
 
-async def _reclaim(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
-    """Take over a spawn whose request was cancelled and stop its child."""
+async def _reclaim(
+    spawn: asyncio.Task[asyncio.subprocess.Process], lease: SlotLease | None
+) -> None:
+    """Take over a spawn whose request was cancelled and stop its child.
+
+    The caller's slot follows the child: it is released only once the spawn
+    has failed (no child) or the leader is reaped, however this task ends.
+    """
+    process: asyncio.subprocess.Process | None = None
     try:
         process = await spawn
+        await _terminate(process, drain=True)
     except Exception:  # ruff: ignore[blind-except]  # no child was started
         return
-    await _terminate(process, drain=True)
+    finally:
+        if lease is not None:
+            if process is None:
+                lease.release()
+            else:
+                _release_when_gone(process, lease)
 
 
-async def read_usage(binary: str) -> dict[str, Any]:
+async def _stop_child(
+    process: asyncio.subprocess.Process, lease: SlotLease | None
+) -> None:
+    """Run the bounded group cleanup, then pass the slot to a surviving owner."""
+    try:
+        await _shielded(_terminate(process, drain=True))
+    finally:
+        _keep_lease_while_live(process, lease)
+
+
+def _group_alive(process: asyncio.subprocess.Process) -> bool:
+    """Whether any member of the leader's process group still exists.
+
+    Returns:
+        ``True`` if the group can still be signalled.
+    """
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, 0)
+        return True
+    return False
+
+
+async def read_usage(binary: str, lease: SlotLease | None = None) -> dict[str, Any]:
     """Run ``agy usage --json`` once and return its parsed envelope.
 
     The child inherits the real HOME and the same denied-environment
@@ -1070,8 +1143,14 @@ async def read_usage(binary: str) -> dict[str, Any]:
     used. Binaries older than 1.5.22 have no ``usage`` subcommand and
     fail closed here.
 
+    The caller's concurrency slot follows the child, not the call: when this
+    function ends (return or cancellation) while a detached owner (the spawn
+    reclaimer or the background reaper) still holds a live child, ``lease`` is
+    marked ``claimed`` and released only when that child is gone.
+
     Args:
         binary: ``agy`` executable.
+        lease: Slot held by the caller, if any.
 
     Returns:
         The parsed envelope, or an empty dict on spawn failure, a
@@ -1086,8 +1165,12 @@ async def read_usage(binary: str) -> dict[str, Any]:
     except asyncio.CancelledError:
         # Cancelled mid-spawn (route deadline): the spawn task keeps running
         # and a tracked reclaimer finishes acquiring the child and runs the
-        # same bounded group cleanup, so it is never left untracked.
-        reclaim = asyncio.create_task(_reclaim(spawn))
+        # same bounded group cleanup, so it is never left untracked. The
+        # reclaimer takes the slot synchronously, before any await, so no
+        # second cancellation can return it while the spawn is pending.
+        if lease is not None:
+            lease.claimed = True
+        reclaim = asyncio.create_task(_reclaim(spawn, lease))
         _reclaims.add(reclaim)
         reclaim.add_done_callback(_reclaims.discard)
         await asyncio.wait(
@@ -1104,13 +1187,19 @@ async def read_usage(binary: str) -> dict[str, Any]:
     except BaseException:
         # Cancelled (route deadline) or failed: stop and reap the whole
         # group while it is still tracked, so no orphan outlives its slot.
-        await _shielded(_terminate(process, drain=True))
+        await _stop_child(process, lease)
         raise
     if stdout is None:
         # Output exceeded the cap: fail closed without buffering any more.
-        await _shielded(_terminate(process, drain=True))
+        await _stop_child(process, lease)
         return {}
-    _active.discard(process)
+    if _group_alive(process):
+        # The leader exited but a same-group helper outlived it: stop the
+        # group before ownership is dropped (the leader is already reaped, so
+        # this does not wait). An empty group, the common case, skips this.
+        await _stop_child(process, lease)
+    else:
+        _active.discard(process)
     if process.returncode != 0:
         return {}
     try:
@@ -1121,11 +1210,17 @@ async def read_usage(binary: str) -> dict[str, Any]:
 
 
 async def shutdown() -> None:
-    """Stop and reap any active agy children for app shutdown."""
-    for reclaim in list(_reclaims):
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                asyncio.shield(reclaim), RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
-            )
-    for process in list(_active):
-        await _shielded(_terminate(process))
+    """Stop and reap any active agy children for app shutdown.
+
+    Pending spawn reclaimers are awaited concurrently under one shared
+    ``RECLAIM_BOUND_FACTOR`` grace deadline, however many there are; those
+    still running at the deadline keep their tracking and ownership. The
+    active children are then stopped concurrently, so the whole call is
+    bounded by ``(RECLAIM_BOUND_FACTOR + 3)`` graces plus one more only when
+    a reaper-owned leader is joined.
+    """
+    if _reclaims:
+        await asyncio.wait(
+            set(_reclaims), timeout=RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
+        )
+    await asyncio.gather(*(_shielded(_terminate(process)) for process in list(_active)))
