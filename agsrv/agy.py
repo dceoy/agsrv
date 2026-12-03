@@ -63,6 +63,8 @@ SANDBOX_ARG = "--sandbox"
 TRANSPORT = "acp-stdio"
 STDOUT_LIMIT = 16 * 1024 * 1024
 DRAIN_CHUNK_BYTES = 64 * 1024
+# A usage payload is a small JSON envelope; anything larger is runaway output.
+USAGE_STDOUT_MAX_BYTES = 1024 * 1024
 CANCEL_GRACE_SECONDS = 5.0
 CLOSE_TIMEOUT_SECONDS = 2.0
 TERMINATE_GRACE_SECONDS = 2.0
@@ -91,6 +93,7 @@ _USAGE_KEYS = {
 }
 
 _active: set[asyncio.subprocess.Process] = set()
+_reapers: dict[asyncio.subprocess.Process, asyncio.Task[None]] = {}
 last_agent_version: str | None = None
 
 
@@ -564,23 +567,30 @@ async def _drain(stream: asyncio.StreamReader) -> None:
             pass
 
 
-async def _reap(process: asyncio.subprocess.Process) -> None:
-    """Reap a SIGKILLed leader without depending on stdout reaching EOF.
+def _close_stdout(process: asyncio.subprocess.Process) -> None:
+    """Close the local stdout pipe transport (idempotent).
 
     asyncio's ``wait()`` also waits for the stdout pipe to close, so a
     descendant in another process group that inherited it could keep the wait
-    pending long after the leader died. After a short grace the local pipe
-    transport is closed, which completes the wait with the leader's status.
+    pending long after the leader died, and the local read descriptor would
+    stay open. Closing the transport releases both.
     """
+    transport = cast(
+        "asyncio.SubprocessTransport",
+        process._transport,  # ruff: ignore[private-member-access]  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage, reportUnknownMemberType]
+    )
+    pipe = transport.get_pipe_transport(1)
+    if pipe is not None:
+        pipe.close()
+
+
+async def _reap_eventually(process: asyncio.subprocess.Process) -> None:
+    """Own a leader that outlived the request-side deadline until it is reaped."""
     try:
-        await asyncio.wait_for(asyncio.shield(process.wait()), TERMINATE_GRACE_SECONDS)
-    except TimeoutError:
-        transport = cast(
-            "asyncio.BaseTransport",
-            process._transport,  # ruff: ignore[private-member-access]  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage, reportUnknownMemberType]
-        )
-        transport.close()
         await process.wait()
+    finally:
+        _active.discard(process)
+        _reapers.pop(process, None)
 
 
 async def _terminate(
@@ -591,32 +601,51 @@ async def _terminate(
     With ``drain`` the child's stdout keeps being consumed until EOF, because
     asyncio's ``wait()`` only completes once the pipe is closed and a stopped
     reader would leave a still-writing child (and its pipe) pending forever.
+
+    The local stdout transport is always closed. Each of the three waits
+    (SIGTERM, drain, final leader wait) is bounded by
+    ``TERMINATE_GRACE_SECONDS``, so the call returns within three graces. A
+    leader still unreaped then is handed to a background task that keeps it
+    in ``_active`` until it exits.
     """
+    reaper = _reapers.get(process)
+    if reaper is not None:
+        # Already handed off: make sure it is killed, wait briefly, keep tracking.
+        _signal_group(process, signal.SIGKILL)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(reaper), TERMINATE_GRACE_SECONDS)
+        return
     drainer = (
         asyncio.create_task(_drain(process.stdout))
         if drain and process.stdout is not None
         else None
     )
+    handed_off = False
     try:
         if process.stdin is not None:
             process.stdin.close()
         if process.returncode is None:
             _signal_group(process, signal.SIGTERM)
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(process.wait(), TERMINATE_GRACE_SECONDS)
-            except TimeoutError:
-                _signal_group(process, signal.SIGKILL)
-                await _reap(process)
-        # Helpers left in the group after the leader exits are killed too.
+        # Escalate for the leader and any helpers left in the group.
         _signal_group(process, signal.SIGKILL)
         if drainer is not None:
             # A helper that escaped the group could hold the pipe open.
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(drainer, TERMINATE_GRACE_SECONDS)
+        _close_stdout(process)
+        try:
+            await asyncio.wait_for(process.wait(), TERMINATE_GRACE_SECONDS)
+        except TimeoutError:
+            handed_off = True
+            _reapers[process] = asyncio.create_task(_reap_eventually(process))
     finally:
         if drainer is not None:
             drainer.cancel()
-        _active.discard(process)
+        _close_stdout(process)
+        if not handed_off:
+            _active.discard(process)
 
 
 async def _shielded(operation: Coroutine[Any, Any, None]) -> None:
@@ -966,6 +995,20 @@ def parse_usage(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _read_capped(stream: asyncio.StreamReader) -> bytes | None:
+    """Read stdout to EOF without buffering past ``USAGE_STDOUT_MAX_BYTES``.
+
+    Returns:
+        The full output, or ``None`` once it exceeds the cap.
+    """
+    buffer = bytearray()
+    while chunk := await stream.read(DRAIN_CHUNK_BYTES):
+        buffer += chunk
+        if len(buffer) > USAGE_STDOUT_MAX_BYTES:
+            return None
+    return bytes(buffer)
+
+
 async def read_usage(binary: str) -> dict[str, Any]:
     """Run ``agy usage --json`` once and return its parsed envelope.
 
@@ -994,15 +1037,21 @@ async def read_usage(binary: str) -> dict[str, Any]:
     except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
         return {}
     _active.add(process)
+    stdout: bytes | None
     try:
-        stdout, _ = await process.communicate()
+        stdout = await _read_capped(cast("asyncio.StreamReader", process.stdout))
+        if stdout is not None:
+            await process.wait()
     except BaseException:
         # Cancelled (route deadline) or failed: stop and reap the whole
         # group while it is still tracked, so no orphan outlives its slot.
         await _shielded(_terminate(process, drain=True))
         raise
-    finally:
-        _active.discard(process)
+    if stdout is None:
+        # Output exceeded the cap: fail closed without buffering any more.
+        await _shielded(_terminate(process, drain=True))
+        return {}
+    _active.discard(process)
     if process.returncode != 0:
         return {}
     try:

@@ -1641,6 +1641,8 @@ def test_agy_rate_limits_timeout_with_flooding_child_returns_504(
     """A route timeout over a stdout-flooding child still answers 504."""
     monkeypatch.setattr(agy, "probe", AsyncMock(return_value=True))
     monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.5)
+    # Lift the cap so the route deadline, not the cap, ends the flood.
+    monkeypatch.setattr(agy, "USAGE_STDOUT_MAX_BYTES", 1 << 60)
     binary, pid_file = _flooding_usage_binary(tmp_path)
     app = _app(tmp_path, agy_max_concurrency=1)
     app.state.settings = replace(
@@ -1817,3 +1819,175 @@ def test_agy_rate_limits_unhealthy_and_timeout(
     app.state.settings = replace(app.state.settings, max_timeout_seconds=0.05)
     app.state.agy_probe_expires = 0
     assert client.get(url, headers=HEADERS).status_code == 504
+
+
+def _stdout_fd(process: asyncio.subprocess.Process) -> int:
+    handle: Any = process
+    transport: Any = handle._transport
+    return int(transport.get_pipe_transport(1).get_extra_info("pipe").fileno())
+
+
+def _fd_target(fd: int) -> str:
+    try:
+        return str(Path(f"/proc/self/fd/{fd}").readlink())
+    except OSError:
+        return "closed"
+
+
+@pytest.mark.asyncio
+async def test_terminate_closes_stdout_when_sigterm_leader_exits_but_pipe_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SIGTERM-responsive leader with an escaped holder leaves no open descriptor."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.4)
+    pid_file = tmp_path / "leader.pid"
+    holder_file = tmp_path / "holder.pid"
+    holder = (
+        f"import os, time\nopen({str(holder_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(20)\n"
+    )
+    script = (
+        "import os, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {holder!r}],\n"
+        "                 start_new_session=True)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    holder_pid = None
+    try:
+        await _wait_for_pid(pid_file)
+        holder_pid = await _wait_for_pid(holder_file)
+        fd = _stdout_fd(process)
+        before = _fd_target(fd)
+        assert before.startswith("pipe:")
+        agy._active.add(process)
+        await asyncio.wait_for(agy._terminate(process, drain=True), 10)
+        await asyncio.sleep(0)  # transport.close() releases the fd on the next tick
+        assert _fd_target(fd) != before
+        assert not _pid_gone(holder_pid)
+        assert process.returncode == -signal.SIGTERM
+        assert process not in agy._active
+    finally:
+        _kill_quietly(holder_pid)
+
+
+def _ignore_signal(_process: object, _sig: object) -> None:
+    """Stand-in for ``_signal_group`` so the leader survives every signal."""
+
+
+async def _stuck_leader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> asyncio.subprocess.Process:
+    """A leader that survives every signal agsrv sends (patched to no-ops)."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; print('up', flush=True); time.sleep(60)",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+        cwd=tmp_path,
+    )
+    assert process.stdout is not None
+    await process.stdout.readline()
+    return process
+
+
+@pytest.mark.asyncio
+async def test_terminate_hands_unreapable_leader_to_background_reaper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request-side wait is bounded; a reaper owns the leader afterwards."""
+    process = await _stuck_leader(tmp_path, monkeypatch)
+    agy._active.add(process)
+    try:
+        started = time.monotonic()
+        await asyncio.wait_for(agy._terminate(process, drain=True), 10)
+        assert time.monotonic() - started < 3 * 0.2 + 1.5
+        # Still tracked, owned by exactly one reaper.
+        assert process in agy._active
+        reaper = agy._reapers[process]
+        # Shutdown neither drops it nor starts a second reaper.
+        await asyncio.wait_for(agy.shutdown(), 10)
+        assert process in agy._active
+        assert agy._reapers[process] is reaper
+        assert not reaper.done()
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+    await asyncio.wait_for(reaper, 10)
+    assert process not in agy._active
+    assert process not in agy._reapers
+    assert process.returncode == -signal.SIGKILL
+
+
+@pytest.mark.asyncio
+async def test_read_usage_cancel_bounded_when_leader_outlives_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled read_usage returns in bounded time with the leader still owned."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.2)
+    binary, pid_file = _sleeping_usage_binary(tmp_path)
+    task = asyncio.create_task(agy.read_usage(binary))
+    pid = await _wait_for_pid(pid_file)
+    monkeypatch.setattr(agy, "_signal_group", _ignore_signal)
+    try:
+        task.cancel()
+        started = time.monotonic()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert time.monotonic() - started < 3 * 0.2 + 1.5
+        assert not _pid_gone(pid)
+        (process,) = agy._active
+        reaper = agy._reapers[process]
+    finally:
+        _kill_quietly(pid)
+    await asyncio.wait_for(reaper, 10)
+    assert not agy._active
+    assert not agy._reapers
+
+
+@pytest.mark.asyncio
+async def test_read_usage_over_cap_returns_empty_and_reaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Output beyond the cap fails closed and the flooding child is reaped."""
+    monkeypatch.setattr(agy, "TERMINATE_GRACE_SECONDS", 0.3)
+    monkeypatch.setattr(agy, "USAGE_STDOUT_MAX_BYTES", 128 * 1024)
+    binary, pid_file = _flooding_usage_binary(tmp_path)
+    task = asyncio.create_task(agy.read_usage(binary))
+    try:
+        assert await asyncio.wait_for(task, 10) == {}
+    finally:
+        _kill_quietly(_read_pid(pid_file))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    pid = _read_pid(pid_file)
+    assert pid is not None
+    assert _pid_gone(pid)
+    assert not agy._active
+
+
+@pytest.mark.asyncio
+async def test_read_usage_parses_json_split_into_many_chunks(tmp_path: Path) -> None:
+    """Small chunks are reassembled; output exactly at the cap is accepted."""
+    payload = json.dumps(USAGE_RAW)
+    binary = _usage_binary(
+        tmp_path,
+        "import sys, time\n"
+        f"data = {payload!r}\n"
+        "for i in range(0, len(data), 7):\n"
+        "    sys.stdout.write(data[i:i + 7])\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.001)\n",
+    )
+    assert await agy.read_usage(binary) == USAGE_RAW
