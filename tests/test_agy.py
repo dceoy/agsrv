@@ -858,10 +858,10 @@ def _app(tmp_path: Path, **overrides: Any) -> Any:  # ruff: ignore[any-type]
 
 
 def test_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The agy backend is disabled by default with two slots."""
+    """The agy backend is disabled by default with four slots."""
     settings = Settings()
     assert settings.agy_enabled is False
-    assert settings.agy_max_concurrency == 2
+    assert settings.agy_max_concurrency == 4
     assert settings.agy_bin == "agy"
     assert settings.agy_model is None
     monkeypatch.setenv("AGSRV_AGY_ENABLED", "true")
