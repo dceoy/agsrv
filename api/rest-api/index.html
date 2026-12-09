@@ -117,6 +117,10 @@
               <ul class="nav flex-column">
               </ul>
             </li>
+            <li class="nav-item" data-bs-level="2"><a href="#rate-limits-routes" class="nav-link">Rate-limits routes</a>
+              <ul class="nav flex-column">
+              </ul>
+            </li>
             <li class="nav-item" data-bs-level="2"><a href="#get-v1agentsclauderate-limits" class="nav-link">GET /v1/agents/claude/rate-limits</a>
               <ul class="nav flex-column">
               </ul>
@@ -397,12 +401,19 @@ return an error result, and the bundled CLI's <code>auth status</code> reports
 <code>loggedIn: true</code>. The probe never uses the sandbox. This proves a configured,
 spawnable CLI whose <code>/usage</code> run succeeds; it does not prove the credential is
 still valid server-side (an expired or revoked token can pass until a real turn
-runs). While the Claude concurrency slot is busy, this endpoint returns the last
-cached health value (even if expired) and never responds 429 because of the
-Claude probe. The Codex entry is unaffected: with Codex enabled and its
-concurrency slot busy and its cached probe has expired, this endpoint can
-still respond 429. The same applies to the Muse entry when Muse is enabled,
-its slot is busy, and its cached probe has expired.</p>
+runs). Listing probes run on each agent's dedicated utility slot (one per
+agent, separate from the <code>AGSRV_*_MAX_CONCURRENCY</code> work slots); while that slot
+is busy, this endpoint returns the last cached health value (even if expired)
+and never responds 429.</p>
+<h2 id="rate-limits-routes">Rate-limits routes<a class="headerlink" href="#rate-limits-routes" title="Permanent link">&para;</a></h2>
+<p>All four rate-limits routes are read-only utility operations. They never take a
+work slot: each agent has one dedicated utility slot, shared with its listing
+probe. Results are cached for 60 seconds and concurrent polls share one backend
+read. While the utility slot is busy, a route serves the last known result
+(even if expired) and answers 429 only when it has none yet. Route timeouts are
+unchanged (<code>AGSRV_MAX_TIMEOUT_SECONDS</code>), and a timed-out read keeps only the
+utility slot while it is cleaned up. The exemption is limited to these routes:
+a query or job whose prompt is <code>/usage</code> is an ordinary work turn.</p>
 <h2 id="get-v1agentsclauderate-limits"><code>GET /v1/agents/claude/rate-limits</code><a class="headerlink" href="#get-v1agentsclauderate-limits" title="Permanent link">&para;</a></h2>
 <p>Runs the local Claude CLI's <code>/usage</code> command and returns the normalized
 rate-limit windows together with the raw text. If the output cannot be
@@ -410,7 +421,9 @@ parsed, <code>available</code> is false. The <code>/usage</code> command consume
 subscription allowance. The route spawns a Claude child process, so it
 receives the same admission, disk-space preflight and per-turn <code>TMPDIR</code>
 handling as a query — unlike the Codex route below, which starts no
-workspace turn.</p>
+workspace turn. It takes no workspace lease: the <code>tools=[]</code> turn cannot touch
+its fresh scratch directory, so a turn leasing the workspace root never blocks
+it. Results are cached for 60 seconds.</p>
 <h2 id="get-v1agentsmuserate-limits"><code>GET /v1/agents/muse/rate-limits</code><a class="headerlink" href="#get-v1agentsmuserate-limits" title="Permanent link">&para;</a></h2>
 <p>Actively refreshes subscription usage via the experimental Muse host
 <code>usage/refresh</code> API without a model call or a session. <code>five_hour</code> and <code>seven_day</code> contain <code>used_percent</code> and an ISO 8601
@@ -433,7 +446,8 @@ backend failures return 502 and timeouts return 504.</p>
 <h2 id="get-v1agentscodexrate-limits"><code>GET /v1/agents/codex/rate-limits</code><a class="headerlink" href="#get-v1agentscodexrate-limits" title="Permanent link">&para;</a></h2>
 <p>Returns <code>plan</code>, <code>primary</code> and <code>secondary</code> windows (<code>used_percent</code> and
 <code>resets_at</code>), <code>reached_type</code>, <code>reset_credits</code>, and the raw SDK payload in
-<code>backend</code>. Missing windows are null.</p>
+<code>backend</code>. Missing windows are null. Results are cached for 60 seconds.
+Disabled or unavailable Codex returns 503.</p>
 <h2 id="durable-asynchronous-jobs">Durable asynchronous jobs<a class="headerlink" href="#durable-asynchronous-jobs" title="Permanent link">&para;</a></h2>
 <p><code>POST /v1/jobs</code> accepts the same discriminated Claude/Codex/Muse JSON body as
 <code>/v1/query</code>. Unlike synchronous queries, the server owns execution after the
