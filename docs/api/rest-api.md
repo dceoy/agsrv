@@ -289,12 +289,21 @@ return an error result, and the bundled CLI's `auth status` reports
 `loggedIn: true`. The probe never uses the sandbox. This proves a configured,
 spawnable CLI whose `/usage` run succeeds; it does not prove the credential is
 still valid server-side (an expired or revoked token can pass until a real turn
-runs). While the Claude concurrency slot is busy, this endpoint returns the last
-cached health value (even if expired) and never responds 429 because of the
-Claude probe. The Codex entry is unaffected: with Codex enabled and its
-concurrency slot busy and its cached probe has expired, this endpoint can
-still respond 429. The same applies to the Muse entry when Muse is enabled,
-its slot is busy, and its cached probe has expired.
+runs). Listing probes run on each agent's dedicated utility slot (one per
+agent, separate from the `AGSRV_*_MAX_CONCURRENCY` work slots); while that slot
+is busy, this endpoint returns the last cached health value (even if expired)
+and never responds 429.
+
+## Rate-limits routes
+
+All four rate-limits routes are read-only utility operations. They never take a
+work slot: each agent has one dedicated utility slot, shared with its listing
+probe. Results are cached for 60 seconds and concurrent polls share one backend
+read. While the utility slot is busy, a route serves the last known result
+(even if expired) and answers 429 only when it has none yet. Route timeouts are
+unchanged (`AGSRV_MAX_TIMEOUT_SECONDS`), and a timed-out read keeps only the
+utility slot while it is cleaned up. The exemption is limited to these routes:
+a query or job whose prompt is `/usage` is an ordinary work turn.
 
 ## `GET /v1/agents/claude/rate-limits`
 
@@ -304,7 +313,9 @@ parsed, `available` is false. The `/usage` command consumes no tokens or
 subscription allowance. The route spawns a Claude child process, so it
 receives the same admission, disk-space preflight and per-turn `TMPDIR`
 handling as a query — unlike the Codex route below, which starts no
-workspace turn.
+workspace turn. It takes no workspace lease: the `tools=[]` turn cannot touch
+its fresh scratch directory, so a turn leasing the workspace root never blocks
+it. Results are cached for 60 seconds.
 
 ## `GET /v1/agents/muse/rate-limits`
 
@@ -333,7 +344,8 @@ backend failures return 502 and timeouts return 504.
 
 Returns `plan`, `primary` and `secondary` windows (`used_percent` and
 `resets_at`), `reached_type`, `reset_credits`, and the raw SDK payload in
-`backend`. Missing windows are null.
+`backend`. Missing windows are null. Results are cached for 60 seconds.
+Disabled or unavailable Codex returns 503.
 
 ## Durable asynchronous jobs
 

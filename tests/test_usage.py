@@ -105,19 +105,38 @@ def test_endpoint(tmp_path: Path) -> None:
     assert runner.stream.call_args.args[0] == "/usage"
     assert runner.options is not None
     assert runner.options.tools == []
+    # Fresh cache: no second /usage run.
+    assert client.get(path, headers=headers).json() == data
+    assert runner.stream_calls == 1
     message.result = "API billing"
+    app.state.claude_usage_expires = 0
     assert client.get(path, headers=headers).json()["available"] is False
     message.is_error = True
+    app.state.claude_usage_expires = 0
     assert client.get(path, headers=headers).status_code == 502
     message.is_error = False
     runner.fail_after = 0
     assert client.get(path, headers=headers).status_code == 502
     runner.fail_after = None
     runner.delay = 0.1
+    timeout = app.state.settings.max_timeout_seconds
     app.state.settings = replace(app.state.settings, max_timeout_seconds=0.01)
     assert client.get(path, headers=headers).status_code == 504
     assert client.get("/v1/agents", headers=headers).status_code == 200
+    app.state.settings = replace(app.state.settings, max_timeout_seconds=timeout)
+    runner.delay = 0
+    message.result = SAMPLE
+    # Saturated work slots no longer starve the quota read.
     app.state.semaphore = asyncio.Semaphore(0)
+    assert client.get(path, headers=headers).json()["available"] is True
+    # A busy utility slot serves the last known value, even when expired...
+    calls = runner.stream_calls
+    app.state.claude_usage_expires = 0
+    app.state.claude_utility_semaphore = asyncio.Semaphore(0)
+    assert client.get(path, headers=headers).json()["available"] is True
+    assert runner.stream_calls == calls
+    # ...and answers 429 only when there is none yet.
+    app.state.claude_usage = {}
     assert client.get(path, headers=headers).status_code == 429
     assert (
         client.get("/v1/agents", headers=headers).json()["claude"]["supports"][
@@ -169,7 +188,7 @@ def test_documented_info_version() -> None:
 async def test_disconnect_quota_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, waiting: bool, external: bool
 ) -> None:
-    """Disconnect cancels either workspace waiting or an active usage stream."""
+    """Disconnect cancels either a single-flight wait or an active usage stream."""
     runner = CleanupRunner()
     app = create_app(
         Settings(
@@ -182,9 +201,9 @@ async def test_disconnect_quota_request(
     )
     original_prepare = main._prepare  # pyright: ignore[reportPrivateUsage]
 
-    async def prepare(request: Request, body: Any) -> Any:  # ruff: ignore[any-type]
+    async def prepare(request: Request, body: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
         body.sandbox = False
-        return await original_prepare(request, body)
+        return await original_prepare(request, body, **kwargs)
 
     monkeypatch.setattr(main, "_prepare", prepare)
     monkeypatch.setattr(main, "DISCONNECT_POLL_INTERVAL", 0.01)
@@ -202,11 +221,16 @@ async def test_disconnect_quota_request(
         if isinstance(route, APIRoute) and route.path == "/v1/agents/claude/rate-limits"
     )
     request = Request({"type": "http", "app": app}, receive)
-    async with app.state.jobs.workspace(tmp_path) if waiting else _empty_context():
+    utility = app.state.claude_utility_semaphore
+    # A workspace lease on the whole root never blocks the tools=[] quota read.
+    async with (
+        app.state.jobs.workspace(tmp_path),
+        app.state.claude_usage_lock if waiting else _empty_context(),
+    ):
         task = asyncio.create_task(endpoint(request))
         if waiting:
-            while not app.state.semaphore.locked():  # ruff: ignore[async-busy-wait]
-                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert not utility.locked()
         else:
             await asyncio.wait_for(runner.started.wait(), 1)
         if external:
@@ -217,6 +241,7 @@ async def test_disconnect_quota_request(
             disconnected = True
             response = await asyncio.wait_for(task, 1)
             assert response.status_code == 499
+        assert not utility.locked()
         assert not app.state.semaphore.locked()
         if waiting:
             assert not runner.started.is_set()
@@ -257,9 +282,9 @@ async def test_cancellation_during_watcher_cleanup(
     original_prepare = main._prepare  # pyright: ignore[reportPrivateUsage]
     cleanup_started = asyncio.Event()
 
-    async def prepare(request: Request, body: Any) -> Any:  # ruff: ignore[any-type]
+    async def prepare(request: Request, body: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
         body.sandbox = False
-        return await original_prepare(request, body)
+        return await original_prepare(request, body, **kwargs)
 
     async def disconnected(_request: Request) -> bool:
         try:
@@ -282,4 +307,4 @@ async def test_cancellation_during_watcher_cleanup(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 1)
-    assert not app.state.semaphore.locked()
+    assert not app.state.claude_utility_semaphore.locked()
