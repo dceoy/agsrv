@@ -38,7 +38,7 @@ No authentication.
   "workspace_root": "/srv/workspaces",
   "default_permission_mode": "acceptEdits",
   "default_allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep"],
-  "max_concurrency": 2,
+  "max_concurrency": 4,
   "auth_required": true,
   "sandbox_allowed_domains": ["github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
 }
@@ -191,7 +191,7 @@ additional handler that declines all approval requests. Rate limits use the
 typed `account/rateLimits/read` request (D2). For network access the adapter
 uses an explicit low-level sandbox policy; otherwise it uses SDK presets (D3).
 Set `AGSRV_CODEX_ENABLED` (default `true`), `AGSRV_CODEX_BIN` (optional SDK
-binary override), and `AGSRV_CODEX_MAX_CONCURRENCY` (default `2`). A disabled
+binary override), and `AGSRV_CODEX_MAX_CONCURRENCY` (default `4`). A disabled
 or unavailable backend returns 503 without affecting Claude.
 
 ### Muse requests
@@ -270,8 +270,8 @@ JSON-RPC error answering the prompt, is a terminal failure: 200 with
 after `session/cancel`; an incompatible handshake or a missing login is 503.
 Durable jobs persist the same envelope; their error codes add
 `agent_protocol_error`, `agent_unavailable` and `model_unsupported`. The
-backend is disabled by default (`AGSRV_AGY_ENABLED=false`) and defaults to two
-active turns across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=2`).
+backend is disabled by default (`AGSRV_AGY_ENABLED=false`) and defaults to four
+active turns across queries and jobs (`AGSRV_AGY_MAX_CONCURRENCY=4`).
 
 ## `GET /v1/agents`
 

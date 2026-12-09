@@ -83,21 +83,21 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_TMP_STAGING_DIRS`         | **required** (unset: server refuses to start) | `mount_root=staging_dir` pairs, comma-separated; see below |
 | `AGSRV_CODEX_BIN`                | unset (SDK bundled binary)       | Optional Codex executable path                           |
 | `AGSRV_CODEX_ENABLED`            | `true`                           | Enable Codex                                             |
-| `AGSRV_CODEX_MAX_CONCURRENCY`    | `2`                              | Simultaneous Codex runs                                  |
+| `AGSRV_CODEX_MAX_CONCURRENCY`    | `4`                              | Simultaneous Codex runs                                  |
 | `AGSRV_MUSE_BIN`                 | unset (PATH search)              | Optional Muse executable path                            |
 | `AGSRV_MUSE_ENABLED`             | `false`                          | Enable Muse (disabled by default, requires login)        |
-| `AGSRV_MUSE_MAX_CONCURRENCY`     | `2`                              | Simultaneous Muse runs                                   |
+| `AGSRV_MUSE_MAX_CONCURRENCY`     | `4`                              | Simultaneous Muse runs                                   |
 | `AGSRV_MUSE_MODEL`               | unset                            | Default model for Muse runs                              |
 | `AGSRV_AGY_ENABLED`              | `false`                          | Enable the agy ACP backend (opt-in, requires `agy` login) |
 | `AGSRV_AGY_BIN`                  | `agy`                            | `agy` executable run as `agy acp`                        |
 | `AGSRV_AGY_MODEL`                | unset                            | Default model; validated against the session's offered models |
-| `AGSRV_AGY_MAX_CONCURRENCY`      | `2`                              | Simultaneous agy turns shared by queries and jobs        |
+| `AGSRV_AGY_MAX_CONCURRENCY`      | `4`                              | Simultaneous agy turns shared by queries and jobs        |
 | `AGSRV_TMP_MIN_FREE_BYTES`      | `536870912`                      | Minimum free bytes on /tmp; 0 disables the check |
 | `AGSRV_WORKSPACE_MIN_FREE_BYTES`| `1073741824`                     | Minimum free bytes on the workspace filesystem; 0 disables the check |
 | `AGSRV_CLAUDE_MODEL`             | unset (SDK default)              | Claude: model used when a request omits `model`          |
 | `AGSRV_CLAUDE_PERMISSION_MODE`   | `acceptEdits`                    | Claude: default permission mode                          |
 | `AGSRV_CLAUDE_ALLOWED_TOOLS`     | `Read,Write,Edit,Bash,Glob,Grep` | Claude: default auto-approve list (not a restriction; see below) |
-| `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `2`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
+| `AGSRV_CLAUDE_MAX_CONCURRENCY`   | `4`                              | Simultaneous Claude runs; excess requests get HTTP 429   |
 | `AGSRV_MAX_TIMEOUT_SECONDS`      | `3600`                           | Default and maximum run duration                         |
 | `AGSRV_TURN_IDLE_SECONDS`        | `1800`                           | A turn with no backend output for this long fails `idle_timeout` and frees its workspace lease. Keep it above the longest single tool call (Claude's `Bash` tool allows up to 600 s of silence) |
 | `AGSRV_WORKSPACE_LEASE_WAIT_SECONDS` | `5`                          | How long a synchronous `/v1/query` waits for a busy workspace before HTTP 409 `workspace_busy` |

@@ -658,7 +658,7 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "Glob",
         "Grep",
     )
-    assert settings.claude_max_concurrency == 2
+    assert settings.claude_max_concurrency == 4
     assert settings.max_timeout_seconds == pytest.approx(3600.0)
     assert (
         settings.claude_sandbox_allowed_domains
@@ -666,9 +666,9 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert settings.codex_bin is None
     assert settings.codex_enabled is True
-    assert settings.codex_max_concurrency == 2
-    assert settings.muse_max_concurrency == 2
-    assert settings.agy_max_concurrency == 2
+    assert settings.codex_max_concurrency == 4
+    assert settings.muse_max_concurrency == 4
+    assert settings.agy_max_concurrency == 4
     assert settings.jobs_max_payload_bytes == 262144
     assert Settings().workspace_root == Path.cwd().resolve()
 
