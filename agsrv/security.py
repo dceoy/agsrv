@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -60,7 +62,32 @@ def auth_dependency(
     require_auth(request.app.state.settings, authorization)
 
 
-def resolve_cwd(settings: Settings, cwd: str | None) -> Path:
+REPOS_DIR = ".agsrv-repos"
+_REPO_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _repo_dirname(repo: str) -> str:
+    """Validate a repository identifier and map it to a single directory name.
+
+    Returns:
+        Deterministic, path-safe directory name under ``REPOS_DIR``.
+
+    Raises:
+        HTTPException: 400 if ``repo`` is blank or contains control characters.
+    """
+    if not repo.strip() or any(not ch.isprintable() for ch in repo):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "repo is not a valid repository identifier",
+        )
+    digest = hashlib.sha256(repo.encode()).hexdigest()[:16]
+    slug = _REPO_SLUG_RE.sub("-", repo).strip(".-")[:48] or "repo"
+    return f"{slug}-{digest}"
+
+
+def resolve_cwd(
+    settings: Settings, cwd: str | None, repo: str | None = None
+) -> Path:
     """Resolve a requested working directory inside the workspace root.
 
     Args:
@@ -68,23 +95,37 @@ def resolve_cwd(settings: Settings, cwd: str | None) -> Path:
         cwd: Requested directory (relative to the root, or absolute). ``None``
             resolves to a fresh per-turn scratch subdirectory of the root, so
             the root itself is never leased or used as a working directory.
+        repo: Optional repository identifier. When provided, resolves to a
+            dedicated per-repository directory under the workspace root
+            (created if needed). Mutually exclusive with ``cwd``.
 
     Returns:
         Resolved existing directory.
 
     Raises:
-        HTTPException: 403 if outside the root; 400 if not an existing directory.
+        HTTPException: 403 if outside the root; 400 if invalid, mutually
+            exclusive with ``cwd``, or not an existing directory.
     """
     base = settings.workspace_root.resolve()
-    if cwd is None:
+    if repo is not None:
+        if cwd is not None:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "cwd and repo are mutually exclusive",
+            )
+        candidate = base / REPOS_DIR / _repo_dirname(repo)
+    elif cwd is None:
         # Created at admission (``admit(..., scratch=True)``) and removed when
         # the turn ends, if still empty. Deliberately not ``resolve()``d: a
         # planted ``SCRATCH_DIR`` symlink must not turn this into an escape or a
         # sticky 403; admission creates it with no-follow operations.
         return base / SCRATCH_DIR / uuid4().hex
-    path = Path(cwd)
-    candidate = path if path.is_absolute() else base / path
-    try:
+    else:
+        path = Path(cwd)
+        candidate = path if path.is_absolute() else base / path
+    try:  # ruff: ignore[too-many-statements-in-try-clause]
+        if repo is not None:
+            candidate.mkdir(parents=True, exist_ok=True)
         resolved = candidate.resolve()
         if not resolved.is_relative_to(base):
             raise HTTPException(

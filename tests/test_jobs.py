@@ -9,6 +9,7 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -20,11 +21,11 @@ from agsrv.jobs import _canonical  # pyright: ignore[reportPrivateUsage]
 from agsrv.main import create_app
 from agsrv.sandbox import SandboxSetupError
 from agsrv.schemas import CodexQueryRequest, QueryRequest
+from agsrv.security import REPOS_DIR, SCRATCH_DIR, resolve_cwd
 from tests.test_main import FakeRunner, canned
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from claude_agent_sdk import ClaudeAgentOptions, Message
 
@@ -711,3 +712,152 @@ def test_reused_app_lifespan_reacquires_database_lock(tmp_path: Path) -> None:
     with TestClient(app) as client:
         job_id = client.post("/v1/jobs", headers=AUTH, json=BODY).json()["job_id"]
         assert _wait(client, job_id)["status"] == "succeeded"
+
+
+def test_resolve_cwd_repo_workspaces(tmp_path: Path) -> None:
+    """Named repositories resolve to dedicated per-repo directories."""
+    settings = _settings(tmp_path)
+    first = resolve_cwd(settings, None, repo="dceoy/agsrv")
+    again = resolve_cwd(settings, None, repo="dceoy/agsrv")
+    second = resolve_cwd(settings, None, repo="dceoy/mteor")
+    repos_root = tmp_path.resolve() / REPOS_DIR
+
+    assert first == again
+    assert first != second
+    assert first.is_dir()
+    assert second.is_dir()
+    assert first.parent == repos_root
+    assert second.parent == repos_root
+
+
+def test_resolve_cwd_repo_validation_and_unchanged_no_repo(tmp_path: Path) -> None:
+    """Validate repo inputs and keep no-repo behavior unchanged."""
+    settings = _settings(tmp_path)
+    explicit = tmp_path / "explicit"
+    explicit.mkdir()
+
+    assert resolve_cwd(settings, "explicit") == explicit.resolve()
+    scratch_a = resolve_cwd(settings, None)
+    scratch_b = resolve_cwd(settings, None)
+    assert scratch_a != scratch_b
+    assert scratch_a.parent == tmp_path.resolve() / SCRATCH_DIR
+
+    with pytest.raises(HTTPException) as conflict:
+        resolve_cwd(settings, "explicit", repo="dceoy/agsrv")
+    assert conflict.value.status_code == 400
+
+    for bad_repo in ("   ", "bad\x00repo", "bad\nrepo"):
+        with pytest.raises(HTTPException) as invalid:
+            resolve_cwd(settings, None, repo=bad_repo)
+        assert invalid.value.status_code == 400
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape_root = tmp_path / "ws"
+    escape_root.mkdir()
+    (escape_root / REPOS_DIR).symlink_to(outside)
+    with pytest.raises(HTTPException) as escaped:
+        resolve_cwd(_settings(escape_root), None, repo="dceoy/agsrv")
+    assert escaped.value.status_code == 403
+
+
+def test_different_repos_run_concurrently_without_lease_blocking(
+    tmp_path: Path,
+) -> None:
+    """Jobs targeting different repositories use separate workspaces concurrently."""
+    runner = MeteredRunner()
+    with TestClient(create_app(_settings(tmp_path), runner)) as client:
+        one = client.post(
+            "/v1/jobs", headers=AUTH, json={**BODY, "repo": "dceoy/agsrv"}
+        ).json()["job_id"]
+        two = client.post(
+            "/v1/jobs", headers=AUTH, json={**BODY, "repo": "dceoy/mteor"}
+        ).json()["job_id"]
+        res_one = _wait(client, one)
+        res_two = _wait(client, two)
+        assert res_one["status"] == "succeeded"
+        assert res_two["status"] == "succeeded"
+        assert res_one["workspace"] != res_two["workspace"]
+        assert Path(res_one["workspace"]).parent == tmp_path.resolve() / REPOS_DIR
+        assert Path(res_two["workspace"]).parent == tmp_path.resolve() / REPOS_DIR
+        assert runner.peak == 2
+
+
+def test_same_repo_reuses_workspace_and_serializes(tmp_path: Path) -> None:
+    """Jobs targeting the same repository share its workspace and serialize."""
+    runner = MeteredRunner()
+    with TestClient(create_app(_settings(tmp_path), runner)) as client:
+        one = client.post(
+            "/v1/jobs", headers=AUTH, json={**BODY, "repo": "dceoy/agsrv"}
+        ).json()["job_id"]
+        two = client.post(
+            "/v1/jobs",
+            headers=AUTH,
+            json={**BODY, "repo": "dceoy/agsrv", "prompt": "next"},
+        ).json()["job_id"]
+        res_one = _wait(client, one)
+        res_two = _wait(client, two)
+        assert res_one["status"] == "succeeded"
+        assert res_two["status"] == "succeeded"
+        assert res_one["workspace"] == res_two["workspace"]
+        assert runner.peak == 1
+
+
+def test_sync_query_repo_workspace_isolation(tmp_path: Path) -> None:
+    """Synchronous queries honor per-repo leases without blocking other repos."""
+    settings = _settings(tmp_path, workspace_lease_wait_seconds=0.05)
+    runner = FakeRunner()
+    with TestClient(create_app(settings, runner)) as client:
+        repo_a_dir = resolve_cwd(settings, None, repo="dceoy/agsrv")
+        client.app.state.jobs.workspaces.add(repo_a_dir)  # type: ignore[attr-defined]
+        try:
+            blocked = client.post(
+                "/v1/query", headers=AUTH, json={**BODY, "repo": "dceoy/agsrv"}
+            )
+            assert blocked.status_code == 409
+            assert blocked.json()["detail"]["code"] == "workspace_busy"
+
+            other = client.post(
+                "/v1/query", headers=AUTH, json={**BODY, "repo": "dceoy/mteor"}
+            )
+            assert other.status_code == 200
+            assert runner.options is not None
+            assert runner.options.cwd is not None
+            assert Path(runner.options.cwd) == resolve_cwd(
+                settings, None, repo="dceoy/mteor"
+            )
+        finally:
+            client.app.state.jobs.workspaces.clear()  # type: ignore[attr-defined]
+
+
+def test_no_repo_requests_unchanged(tmp_path: Path) -> None:
+    """Requests without repo keep existing explicit cwd and scratch behavior."""
+    explicit = tmp_path / "proj"
+    explicit.mkdir()
+    runner = FakeRunner()
+    with TestClient(create_app(_settings(tmp_path), runner)) as client:
+        exp_resp = client.post(
+            "/v1/query", headers=AUTH, json={**BODY, "cwd": "proj"}
+        )
+        assert exp_resp.status_code == 200
+        assert runner.options is not None
+        assert runner.options.cwd is not None
+        assert Path(runner.options.cwd) == explicit.resolve()
+
+        job_one = _wait(
+            client, client.post("/v1/jobs", headers=AUTH, json=BODY).json()["job_id"]
+        )
+        job_two = _wait(
+            client, client.post("/v1/jobs", headers=AUTH, json=BODY).json()["job_id"]
+        )
+        assert job_one["workspace"] != job_two["workspace"]
+        assert Path(job_one["workspace"]).parent == tmp_path.resolve() / SCRATCH_DIR
+        assert Path(job_two["workspace"]).parent == tmp_path.resolve() / SCRATCH_DIR
+
+
+def test_canonical_omits_unset_repo() -> None:
+    """Omitting repo preserves canonical payload hashes for existing jobs."""
+    req = QueryRequest(agent="claude", prompt="hi")
+    assert '"repo"' not in _canonical(req)
+    req_with_repo = QueryRequest(agent="claude", prompt="hi", repo="dceoy/agsrv")
+    assert '"repo":"dceoy/agsrv"' in _canonical(req_with_repo)

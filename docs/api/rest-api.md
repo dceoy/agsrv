@@ -60,6 +60,7 @@ Claude request (`agent` and `prompt` are required):
   "prompt": "List the Python files",
   "model": null,
   "cwd": "myproject",
+  "repo": null,
   "allowed_tools": ["Read", "Glob"],
   "permission_mode": "default",
   "max_turns": 5,
@@ -85,6 +86,13 @@ Claude request (`agent` and `prompt` are required):
   be established (unknown home, unusable cache directory, missing bundled CLI)
   the response is 503.
 - `cwd`: relative to `AGSRV_WORKSPACE_ROOT`, or absolute inside it.
+- `repo`: optional repository identifier (1–256 characters, mutually exclusive
+  with `cwd`). When set across any agent (`/v1/query` or `/v1/jobs`), the
+  server resolves the working directory to a dedicated per-repository directory
+  under `AGSRV_WORKSPACE_ROOT/.agsrv-repos/` (created if needed), so requests
+  for different repositories never lease-block each other while requests for the
+  same repository share that repository's workspace. When both `cwd` and
+  `repo` are omitted, each turn gets a fresh scratch directory.
 - `allowed_tools`: an auto-approve list, not a restriction. It names tools the
   run may use without a permission decision; it does not remove other tools,
   and file edits are still approved under `acceptEdits`. When omitted, the

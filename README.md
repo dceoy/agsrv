@@ -59,7 +59,7 @@ curl -sS https://agsrv.example.net/v1/jobs \
   -H "Authorization: Bearer $AGSRV_API_KEY" \
   -H "Idempotency-Key: muse-vm-task-001" \
   -H "Content-Type: application/json" \
-  -d '{"agent": "claude", "prompt": "Summarize README.md", "cwd": "myproject"}'
+  -d '{"agent": "claude", "prompt": "Summarize README.md", "repo": "dceoy/agsrv"}'
 # Poll GET /v1/jobs/<job_id> from a replacement VM using the same bearer key.
 ```
 
@@ -79,7 +79,7 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_API_KEY`                  | unset                            | Bearer token clients must send                           |
 | `AGSRV_ALLOW_UNAUTHENTICATED`    | `false`                          | Allow requests with no key configured (local dev only)   |
 | `AGSRV_ALLOW_UNSANDBOXED`        | `false`                          | Allow Claude, Muse and agy requests to set `sandbox: false` |
-| `AGSRV_WORKSPACE_ROOT`           | current directory                | All request `cwd` values must resolve inside this path   |
+| `AGSRV_WORKSPACE_ROOT`           | current directory                | All request `cwd` and `repo` workspaces resolve inside this path |
 | `AGSRV_TMP_STAGING_DIRS`         | **required** (unset: server refuses to start) | `mount_root=staging_dir` pairs, comma-separated; see below |
 | `AGSRV_CODEX_BIN`                | unset (SDK bundled binary)       | Optional Codex executable path                           |
 | `AGSRV_CODEX_ENABLED`            | `true`                           | Enable Codex                                             |

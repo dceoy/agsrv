@@ -87,6 +87,8 @@ def _canonical(body: AnyRequest) -> str:
         exclude["options"] = {"service_tier"}
     if isinstance(body, QueryRequest) and not body.fast_mode:
         exclude["fast_mode"] = True
+    if body.repo is None:
+        exclude["repo"] = True
     return json.dumps(
         body.model_dump(mode="json", exclude=exclude),
         sort_keys=True,
@@ -209,7 +211,8 @@ class JobManager:
             try:
                 body = _REQUEST.validate_json(row["request_json"])
                 admitted = self.app.state.anchors.admit(
-                    self._validate(body), scratch=body.cwd is None
+                    self._validate(body),
+                    scratch=body.cwd is None and body.repo is None,
                 )
             except (ValidationError, HTTPException, OSError, ValueError):
                 logger.warning("queued job %s failed revalidation", row["job_id"])
@@ -258,7 +261,7 @@ class JobManager:
             HTTPException: If the execution policy is invalid.
         """
         settings: Settings = self.app.state.settings
-        cwd = resolve_cwd(settings, body.cwd)
+        cwd = resolve_cwd(settings, body.cwd, repo=body.repo)
         if body.timeout_seconds is not None and (
             body.timeout_seconds > settings.max_timeout_seconds
         ):
@@ -305,7 +308,8 @@ class JobManager:
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Idempotency-Key")
         admitted = self.app.state.anchors.admit(
-            self._validate(body), scratch=body.cwd is None
+            self._validate(body),
+            scratch=body.cwd is None and body.repo is None,
         )
         try:
             return self._enqueue(body, authorization, idempotency_key, admitted)

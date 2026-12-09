@@ -19,6 +19,7 @@ class QueryRequest(BaseModel):
     prompt: str = Field(min_length=1)
     model: str | None = None
     cwd: str | None = None
+    repo: str | None = Field(default=None, min_length=1, max_length=256)
     allowed_tools: list[str] | None = None
     permission_mode: PermissionMode | None = None
     max_turns: int | None = Field(default=None, ge=1, le=1000)
@@ -49,6 +50,7 @@ class CodexQueryRequest(BaseModel):
     model: str | None = None
     effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
     cwd: str | None = None
+    repo: str | None = Field(default=None, min_length=1, max_length=256)
     timeout_seconds: float | None = Field(default=None, gt=0)
     include_messages: bool = True
     options: CodexOptions = Field(default_factory=CodexOptions)
@@ -96,6 +98,7 @@ class MuseQueryRequest(BaseModel):
         | None
     ) = None
     cwd: str | None = None
+    repo: str | None = Field(default=None, min_length=1, max_length=256)
     timeout_seconds: float | None = Field(default=None, gt=0)
     include_messages: bool = True
     sandbox: bool = True
@@ -123,6 +126,7 @@ class AgyQueryRequest(BaseModel):
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
     )
     cwd: str | None = None
+    repo: str | None = Field(default=None, min_length=1, max_length=256)
     timeout_seconds: float | None = Field(default=None, gt=0)
     include_messages: bool = True
     sandbox: bool = True

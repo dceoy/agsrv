@@ -87,7 +87,7 @@ async def _prepare(
         HTTPException: On validation, admission, permission, or capacity errors.
     """
     settings: Settings = request.app.state.settings
-    cwd = resolve_cwd(settings, body.cwd)
+    cwd = resolve_cwd(settings, body.cwd, repo=body.repo)
     # Cheap input validation first: a bad request is a 400 even when admission
     # (staging, opening the cwd) would fail with 503.
     check_permission_mode(settings, body.permission_mode)
@@ -110,7 +110,9 @@ async def _prepare(
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Claude is disabled or unavailable"
         )
-    admitted = request.app.state.anchors.admit(cwd, scratch=body.cwd is None)
+    admitted = request.app.state.anchors.admit(
+        cwd, scratch=body.cwd is None and body.repo is None
+    )
     try:
         check_space(settings, request.app.state.anchors, admitted)
         return await _prepare_admitted(request, body, admitted, timeout)
@@ -353,14 +355,14 @@ async def _codex_query(  # ruff: ignore[complex-structure]
 ) -> dict[str, Any]:
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
-    cwd = resolve_cwd(settings, body.cwd)
+    cwd = resolve_cwd(settings, body.cwd, repo=body.repo)
     timeout = body.timeout_seconds or settings.max_timeout_seconds
     if timeout > settings.max_timeout_seconds:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
         )
-    admitted = anchors.admit(cwd, scratch=body.cwd is None)
+    admitted = anchors.admit(cwd, scratch=body.cwd is None and body.repo is None)
     handed_off = False
     lease: _SlotLease | None = None
     try:  # ruff: ignore[too-many-statements-in-try-clause]
@@ -505,7 +507,7 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
     check_sandbox_opt_out(settings, sandbox=body.sandbox)
-    cwd = resolve_cwd(settings, body.cwd)
+    cwd = resolve_cwd(settings, body.cwd, repo=body.repo)
     if body.sandbox:
         check_agy_sandbox_cwd(cwd)
     timeout = body.timeout_seconds or settings.max_timeout_seconds
@@ -521,7 +523,7 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
         )
-    admitted = anchors.admit(cwd, scratch=body.cwd is None)
+    admitted = anchors.admit(cwd, scratch=body.cwd is None and body.repo is None)
     handed_off = False
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         check_space(settings, anchors, admitted)
@@ -732,7 +734,7 @@ async def _muse_query(  # ruff: ignore[complex-structure]
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
     check_sandbox_opt_out(settings, sandbox=body.sandbox)
-    cwd = resolve_cwd(settings, body.cwd)
+    cwd = resolve_cwd(settings, body.cwd, repo=body.repo)
     if body.sandbox:
         check_sandbox_cwd(cwd)
     timeout = body.timeout_seconds or settings.max_timeout_seconds
@@ -750,7 +752,7 @@ async def _muse_query(  # ruff: ignore[complex-structure]
         )
     # Admission and the cheap preflight precede any queueing, as for the
     # other agent paths; the descriptor is released when the task finishes.
-    admitted = anchors.admit(cwd, scratch=body.cwd is None)
+    admitted = anchors.admit(cwd, scratch=body.cwd is None and body.repo is None)
 
     async def execute() -> dict[str, Any]:
         async with (
