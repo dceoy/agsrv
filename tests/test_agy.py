@@ -2515,13 +2515,14 @@ async def test_cold_rate_limits_probe_keeps_slot_until_leader_reaped(
             pid = _read_pid(pid_file)
             assert response.status_code == 429
             assert not usage_marker.exists()  # no usage child beside the probe
-            assert app.state.agy_semaphore.locked()  # the live leader owns it
+            assert app.state.agy_utility_semaphore.locked()  # the live leader owns it
+            assert not app.state.agy_semaphore.locked()  # work slots untouched
             again = await asyncio.wait_for(http.get(url), 20)
             assert again.status_code == 429
             assert not usage_marker.exists()
             assert pid is not None
             _kill_quietly(pid)
-            await asyncio.wait_for(_until_free(app.state.agy_semaphore), 10)
+            await asyncio.wait_for(_until_free(app.state.agy_utility_semaphore), 10)
             assert not agy._active
     finally:
         _kill_quietly(pid or _read_pid(pid_file))
@@ -2540,10 +2541,10 @@ async def test_listing_probe_and_turn_keep_slot_for_stalled_leader(
     try:
         assert await asyncio.wait_for(main._agy_available(app), 20) is True
         pid = _read_pid(pid_file)
-        assert app.state.agy_semaphore.locked()
+        assert app.state.agy_utility_semaphore.locked()
         assert pid is not None
         _kill_quietly(pid)
-        await asyncio.wait_for(_until_free(app.state.agy_semaphore), 10)
+        await asyncio.wait_for(_until_free(app.state.agy_utility_semaphore), 10)
         assert not agy._active
     finally:
         _kill_quietly(pid or _read_pid(pid_file))
@@ -2564,9 +2565,9 @@ async def test_timed_out_probe_keeps_slot_for_live_leader(
         assert await asyncio.wait_for(main._agy_available(app), 20) is False
         pid = await _wait_for_pid(pid_file)
         await asyncio.sleep(0.5)
-        assert app.state.agy_semaphore.locked()
+        assert app.state.agy_utility_semaphore.locked()
         _kill_quietly(pid)
-        await asyncio.wait_for(_until_free(app.state.agy_semaphore), 10)
+        await asyncio.wait_for(_until_free(app.state.agy_utility_semaphore), 10)
     finally:
         _kill_quietly(pid or _read_pid(pid_file))
 

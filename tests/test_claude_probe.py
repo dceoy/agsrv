@@ -287,12 +287,13 @@ async def test_cancelled_probe_releases_slot(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert app.state.semaphore.locked()
+    assert app.state.claude_utility_semaphore.locked()
+    assert not app.state.semaphore.locked()  # never a work slot
     assert not app.state.claude_healthy
     cleanup.set()
     await asyncio.sleep(0)
     await asyncio.sleep(0)
-    assert not app.state.semaphore.locked()
+    assert not app.state.claude_utility_semaphore.locked()
     assert app.state.claude_probe_expires == 0
 
 
@@ -339,20 +340,20 @@ async def test_concurrent_probe_and_busy_slot(
     assert await first
     assert await second
     assert calls == 1
-    # Expired cache plus busy slot: cached healthy value, no 429, no probe.
+    # Expired cache plus busy utility slot: cached value, no 429, no probe.
     app.state.claude_probe_expires = 0
-    await app.state.semaphore.acquire()
+    await app.state.claude_utility_semaphore.acquire()
     assert await main._claude_available(app)
     assert calls == 1
     app.state.claude_healthy = False
     assert not await main._claude_available(app)
-    app.state.semaphore.release()
+    app.state.claude_utility_semaphore.release()
 
 
 def test_agents_listing_never_429_when_busy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """GET /v1/agents returns the cached healthy value while the slot is busy."""
+    """GET /v1/agents returns the cached value while the utility slot is busy."""
     settings = replace(
         Settings(workspace_root=tmp_path, claude_max_concurrency=1),
         api_key="secret",
@@ -364,7 +365,7 @@ def test_agents_listing_never_429_when_busy(
     with TestClient(app) as client:
         assert client.get("/v1/agents", headers=AUTH).json()["claude"]["healthy"]
         app.state.claude_probe_expires = 0
-        app.state.semaphore._value = 0  # slot busy
+        app.state.claude_utility_semaphore._value = 0  # utility slot busy
         response = client.get("/v1/agents", headers=AUTH)
         assert response.status_code == 200
         assert response.json()["claude"]["healthy"] is True

@@ -499,6 +499,7 @@ def test_rate_limits_use_private_tmpdir(
         assert not directory.exists()
         monkeypatch.setattr(os, "statvfs", statvfs_stub(lambda: 0))
         runner.stream_calls = 0
+        app.state.claude_usage_expires = 0
         assert client.get(path, headers=headers).status_code == 503
         assert runner.stream_calls == 0
         _clean(app, tmp_path)

@@ -123,7 +123,9 @@ a working directory on a separate mount must pass its own check) and returns
 HTTP 503 when either enabled threshold is unmet. Queued work is checked again,
 after its last wait, immediately before creation. The Claude rate-limits route
 spawns a Claude child process and gets the same admission, preflight and
-`TMPDIR` handling; the Codex rate-limits route starts no workspace turn.
+`TMPDIR` handling, but takes no workspace lease (its `tools=[]` turn cannot
+touch its fresh scratch directory); the Codex rate-limits route starts no
+workspace turn.
 Muse queries and jobs spawn a `muse serve` child per turn in the working
 directory and get the same admission, preflight and per-turn directory, exported
 as `TMPDIR` in the child's environment (verified at the spawn-options level only;
@@ -310,11 +312,21 @@ availability probes (approximately 30 seconds), and queries return 503 when
 the selected agent is disabled or unavailable. The Claude probe runs the local
 `/usage` command and consumes no tokens or subscription allowance; the Muse
 probe checks that a `muse serve` host starts with ephemeral durability and
-sandboxing available. The endpoint never returns 429 because of the Claude
-probe — while the Claude slot is busy it serves the last cached value; the
-Codex entry can still produce 429 (Codex enabled, its slot busy, its cached
-probe expired), and so can the Muse entry (Muse enabled, its slot busy, its
-cached probe expired).
+sandboxing available. The endpoint never returns 429: while an agent's
+utility slot is busy it serves that agent's last cached value.
+
+Read-only utility operations — the rate-limits routes and the listing's
+availability probes — never take a work slot (`AGSRV_*_MAX_CONCURRENCY`).
+Each agent has one dedicated utility slot instead, so quota checks keep
+working while work turns saturate the agent, and a hung utility operation
+(still bounded by its timeout) can never hold a work slot. Every rate-limits
+route caches its result for 60 seconds and coalesces concurrent polls into one
+backend read; while the utility slot is busy (a listing probe, or a timed-out
+read still being cleaned up) the route serves the last known result, even if
+expired, and returns 429 only when it has none yet. Only these dedicated
+routes are exempt: a `/v1/query` or `/v1/jobs` request whose prompt is
+`/usage` is an ordinary work turn. Probes that run inside a work turn (before
+its first use, or after the cache expires) use that turn's own work slot.
 
 Each agent also has a rate-limits route (see the endpoints table): Claude's
 returns the local `/usage` result, Codex's the typed

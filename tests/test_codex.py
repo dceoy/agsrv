@@ -331,6 +331,7 @@ def test_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run.side_effect = RuntimeError()
     assert client.post("/v1/query", headers=headers, json=body).status_code == 502
     limits.side_effect = RuntimeError()
+    app.state.codex_usage_expires = 0
     assert (
         client.get("/v1/agents/codex/rate-limits", headers=headers).status_code == 502
     )
@@ -391,7 +392,7 @@ async def assert_probe_cache_after_cleanup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query_deadline", [False, True])
-async def test_probe_timeout_releases_waiters_but_keeps_slot(
+async def test_probe_timeout_releases_waiters_but_keeps_slot(  # ruff: ignore[too-many-statements]
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, query_deadline: bool
 ) -> None:
     """A blocked SDK start retains capacity until its late child is closed."""
@@ -448,17 +449,30 @@ async def test_probe_timeout_releases_waiters_but_keeps_slot(
                 assert not first_response.json()["codex"]["healthy"]
             assert not second_response.json()["codex"]["healthy"]
             assert not release.is_set()
-            assert app.state.codex_semaphore.locked()
-            assert (await http.get("/v1/agents/codex/rate-limits")).status_code == 429
+            # A query's probe holds its work slot; a listing probe the utility one.
+            slot: asyncio.Semaphore = (
+                app.state.codex_semaphore
+                if query_deadline
+                else app.state.codex_utility_semaphore
+            )
+            other: asyncio.Semaphore = (
+                app.state.codex_utility_semaphore
+                if query_deadline
+                else app.state.codex_semaphore
+            )
+            assert slot.locked()
+            assert not other.locked()
+            # The timed-out probe cached "unhealthy": 503 before any slot.
+            assert (await http.get("/v1/agents/codex/rate-limits")).status_code == 503
         finally:
             release.set()
         assert await asyncio.to_thread(closed.wait, 1)
         assert processes[0].poll() is not None
         for _ in range(100):
-            if not app.state.codex_semaphore.locked():
+            if not slot.locked():
                 break
             await asyncio.sleep(0.01)
-        assert app.state.codex_semaphore._value == 1  # pyright: ignore[reportPrivateUsage]
+        assert slot._value == 1  # pyright: ignore[reportPrivateUsage]
         assert not main._pump_tasks  # pyright: ignore[reportPrivateUsage]
         await assert_probe_cache_after_cleanup(
             http, monkeypatch, query_deadline=query_deadline
@@ -519,17 +533,32 @@ async def test_warm_cache_start_timeout_keeps_slot(
             response = await asyncio.wait_for(first, 0.25)
             assert response.status_code == 504
             assert not release.is_set()
-            assert app.state.codex_semaphore.locked()
-            assert (await http.get("/v1/agents/codex/rate-limits")).status_code == 429
+            # A query keeps its work slot; a quota read only the utility slot.
+            slot: asyncio.Semaphore = (
+                app.state.codex_semaphore
+                if query
+                else app.state.codex_utility_semaphore
+            )
+            other: asyncio.Semaphore = (
+                app.state.codex_utility_semaphore
+                if query
+                else app.state.codex_semaphore
+            )
+            assert slot.locked()
+            assert not other.locked()
+            if not query:  # busy utility slot and no last value yet
+                assert (
+                    await http.get("/v1/agents/codex/rate-limits")
+                ).status_code == 429
         finally:
             release.set()
         assert await asyncio.to_thread(closed.wait, 1)
         assert processes[0].poll() is not None
         for _ in range(100):
-            if not app.state.codex_semaphore.locked():
+            if not slot.locked():
                 break
             await asyncio.sleep(0.01)
-        assert app.state.codex_semaphore._value == 1  # pyright: ignore[reportPrivateUsage]
+        assert slot._value == 1  # pyright: ignore[reportPrivateUsage]
         assert not main._pump_tasks  # pyright: ignore[reportPrivateUsage]
 
 
@@ -712,7 +741,7 @@ async def test_cancel_during_transport_start(monkeypatch: pytest.MonkeyPatch) ->
     app.state.codex_semaphore = asyncio.Semaphore(1)
 
     async def operation() -> None:
-        async with main._codex_slot(app):  # pyright: ignore[reportPrivateUsage]
+        async with main._semaphore_slot(app.state.codex_semaphore):  # pyright: ignore[reportPrivateUsage]
             await codex.probe(None)
 
     task = asyncio.create_task(operation())
@@ -809,7 +838,7 @@ def test_saturated_executor_closes_real_transport(
 def test_metadata_capacity_timeout_and_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Metadata starts require capacity; cached health and OpenAPI remain available."""
+    """Metadata starts use the utility slot; cached health and OpenAPI remain."""
     app = create_app(
         Settings(workspace_root=tmp_path, max_timeout_seconds=0.01, api_key="key")
     )
@@ -823,15 +852,15 @@ def test_metadata_capacity_timeout_and_schema(
     monkeypatch.setattr(codex, "probe", probe)
     monkeypatch.setattr(codex, "read_rate_limits", limits)
     client = TestClient(app, headers={"Authorization": "Bearer key"})
-    app.state.codex_semaphore = asyncio.Semaphore(0)
-    assert client.get("/v1/agents").status_code == 429
-    assert client.get("/v1/agents/codex/rate-limits").status_code == 429
-    probe.assert_not_awaited()
-    app.state.codex_semaphore = asyncio.Semaphore(1)
-    assert client.get("/v1/agents").status_code == 200
-    app.state.codex_semaphore = asyncio.Semaphore(0)
+    app.state.codex_semaphore = asyncio.Semaphore(0)  # work slots saturated
     assert client.get("/v1/agents").json()["codex"]["healthy"] is True
-    app.state.codex_semaphore = asyncio.Semaphore(1)
+    probe.assert_awaited_once()
+    app.state.codex_probe_expires = 0
+    app.state.codex_utility_semaphore = asyncio.Semaphore(0)
+    assert client.get("/v1/agents").json()["codex"]["healthy"] is True
+    probe.assert_awaited_once()
+    assert client.get("/v1/agents/codex/rate-limits").status_code == 429
+    app.state.codex_utility_semaphore = asyncio.Semaphore(1)
     assert client.get("/v1/agents/codex/rate-limits").status_code == 504
     schema = client.get("/openapi.json").json()["paths"]["/v1/query"]["post"][
         "responses"

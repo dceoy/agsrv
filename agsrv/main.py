@@ -63,6 +63,11 @@ PROBE_TIMEOUT = 10.0
 MUSE_PROBE_TIMEOUT = 10.0
 AGY_PROBE_TTL = 30.0
 AGY_USAGE_TTL = 60.0
+CLAUDE_USAGE_TTL = 60.0
+CODEX_USAGE_TTL = 60.0
+# Read-only utility operations (rate limits, listing probes) run on their own
+# per-agent slot so busy work turns never starve the monitoring that watches them.
+UTILITY_CONCURRENCY = 1
 _USAGE_RESPONSE: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 # Keep detached Codex cleanup alive if the request task is cancelled.
@@ -75,9 +80,19 @@ IDLE_DETAIL = {"code": "idle_timeout", "message": "agent made no progress"}
 
 
 async def _prepare(
-    request: Request, body: QueryRequest, *, check_claude_cache: bool = False
+    request: Request,
+    body: QueryRequest,
+    *,
+    check_claude_cache: bool = False,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[Admitted, Path | None, float, asyncio.Semaphore]:
     """Validate a request, admit its cwd and acquire a concurrency slot.
+
+    Args:
+        request: Incoming request.
+        body: Claude request to validate.
+        check_claude_cache: Fail fast on a fresh unhealthy Claude probe.
+        semaphore: Slot to take; defaults to the Claude work semaphore.
 
     Returns:
         Admitted working directory (the caller must close it), sandbox home,
@@ -113,14 +128,19 @@ async def _prepare(
     admitted = request.app.state.anchors.admit(cwd, scratch=body.cwd is None)
     try:
         check_space(settings, request.app.state.anchors, admitted)
-        return await _prepare_admitted(request, body, admitted, timeout)
+        return await _prepare_admitted(
+            body, admitted, timeout, semaphore or request.app.state.semaphore
+        )
     except BaseException:
         admitted.close()
         raise
 
 
 async def _prepare_admitted(
-    request: Request, body: QueryRequest, admitted: Admitted, limit: float
+    body: QueryRequest,
+    admitted: Admitted,
+    limit: float,
+    semaphore: asyncio.Semaphore,
 ) -> tuple[Admitted, Path | None, float, asyncio.Semaphore]:
     """Validate policy for an admitted cwd and acquire a concurrency slot.
 
@@ -140,7 +160,6 @@ async def _prepare_admitted(
             home_error = exc  # 503 is deferred so that 429 takes precedence
         else:
             check_sandbox_cwd(cwd, home)
-    semaphore: asyncio.Semaphore = request.app.state.semaphore
     if semaphore.locked():
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS, "agent concurrency limit reached"
@@ -167,17 +186,6 @@ class _SlotLease:
         if not self.released:
             self.released = True
             self.semaphore.release()
-
-
-@asynccontextmanager
-async def _codex_slot(app: FastAPI) -> AsyncGenerator[_SlotLease, None]:
-    """Acquire Codex capacity.
-
-    Yields:
-        After acquiring the slot.
-    """
-    async with _semaphore_slot(app.state.codex_semaphore) as lease:
-        yield lease
 
 
 @asynccontextmanager
@@ -214,10 +222,10 @@ async def _claude_available(app: FastAPI, *, lease: _SlotLease | None = None) ->
             def operation() -> Coroutine[Any, Any, bool]:
                 return claude.probe(app.state.runner, app.state.settings)
 
-            semaphore: asyncio.Semaphore = app.state.semaphore
+            semaphore: asyncio.Semaphore = app.state.claude_utility_semaphore
             if lease is None and semaphore.locked():
-                # The agents listing must never fail because the slot is busy:
-                # serve the last known value, even if expired, and probe later.
+                # The agents listing must never fail because the utility slot is
+                # busy: serve the last known value, even if expired.
                 return cast("bool", app.state.claude_healthy)
             if lease is None:
                 await semaphore.acquire()  # immediate: not locked
@@ -250,7 +258,11 @@ async def _codex_available(app: FastAPI, *, lease: _SlotLease | None = None) -> 
                 return codex.probe(settings.codex_bin)
 
             if lease is None:
-                async with _codex_slot(app) as acquired:
+                semaphore: asyncio.Semaphore = app.state.codex_utility_semaphore
+                if semaphore.locked():
+                    # Listing never fails or waits while the utility slot is busy.
+                    return cast("bool", app.state.codex_healthy)
+                async with _semaphore_slot(semaphore) as acquired:
                     app.state.codex_healthy = await _timed_probe(
                         app, acquired, operation, "codex"
                     )
@@ -467,9 +479,9 @@ async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bo
                 return lambda: agy.probe(settings.agy_bin, held)
 
             if lease is None:
-                semaphore: asyncio.Semaphore = app.state.agy_semaphore
+                semaphore: asyncio.Semaphore = app.state.agy_utility_semaphore
                 if semaphore.locked():
-                    # Listing never fails or waits while a turn holds the slot.
+                    # Listing never fails or waits while the utility slot is busy.
                     return cast("bool", app.state.agy_healthy)
                 async with _semaphore_slot(semaphore) as acquired:
                     app.state.agy_healthy = await _timed_probe(
@@ -656,7 +668,11 @@ async def _muse_available(app: FastAPI, *, lease: _SlotLease | None = None) -> b
         now = time.monotonic()
         if now >= app.state.muse_probe_expires:
             if lease is None:
-                async with _muse_slot(app) as acquired:
+                semaphore: asyncio.Semaphore = app.state.muse_utility_semaphore
+                if semaphore.locked():
+                    # Listing never fails or waits while the utility slot is busy.
+                    return cast("bool", app.state.muse_healthy)
+                async with _semaphore_slot(semaphore) as acquired:
                     app.state.muse_healthy = await _timed_muse_probe(app, acquired)
             else:
                 app.state.muse_healthy = await _timed_muse_probe(app, lease)
@@ -928,7 +944,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
         dependencies=[Auth],
         response_model=dict[str, Any],
     )
-    async def claude_rate_limits(  # ruff: ignore[complex-structure, too-many-statements, too-many-locals]  # pyright: ignore[reportUnusedFunction]
+    async def claude_rate_limits(  # ruff: ignore[complex-structure, too-many-statements, too-many-locals, too-many-branches]  # pyright: ignore[reportUnusedFunction]
         request: Request,
     ) -> dict[str, Any] | Response:
         body = QueryRequest(
@@ -939,8 +955,8 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
             include_messages=False,
         )
         anchors: Anchors = app.state.anchors
-        admitted, home, timeout, semaphore = await _prepare(request, body)
-        cwd = admitted.path
+        utility: asyncio.Semaphore = app.state.claude_utility_semaphore
+        prepared: tuple[Admitted, Path | None, float, asyncio.Semaphore] | None = None
         task = cast("asyncio.Task[object]", asyncio.current_task())
         client_gone = False
 
@@ -954,13 +970,19 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
         watcher = asyncio.create_task(watch_disconnect())
         options_built = False
         try:  # ruff: ignore[too-many-statements-in-try-clause]
-            async with asyncio.timeout(timeout):
-                async with (
-                    app.state.jobs.workspace(
-                        cwd, wait=settings.workspace_lease_wait_seconds
-                    ),
-                    turn_tmpdir(settings, anchors, admitted) as tmpdir,
+            async with (
+                asyncio.timeout(app.state.settings.max_timeout_seconds),
+                app.state.claude_usage_lock,
+            ):
+                if time.monotonic() < app.state.claude_usage_expires or (
+                    utility.locked() and app.state.claude_usage
                 ):
+                    return cast("dict[str, Any]", app.state.claude_usage)
+                prepared = await _prepare(request, body, semaphore=utility)
+                admitted, home, _, _ = prepared
+                cwd = admitted.path
+                # tools=[] cannot touch the fresh scratch cwd: no workspace lease.
+                async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
                     options = build_options(body, settings, cwd, home, tmpdir)
                     options.tools = []
                     options_built = True
@@ -972,10 +994,12 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                 if result.is_error:
                     msg = "Claude rate limits failed"
                     raise AgentExecutionError(msg)  # ruff: ignore[raise-within-try]
-                return {
+                app.state.claude_usage = {
                     **parse_usage(result.result or ""),
                     "backend": result.model_dump(mode="json"),
                 }
+                app.state.claude_usage_expires = time.monotonic() + CLAUDE_USAGE_TTL
+                return cast("dict[str, Any]", app.state.claude_usage)
         except asyncio.CancelledError:
             if client_gone and task.uncancel() == 0:
                 return Response(status_code=499)
@@ -1005,24 +1029,41 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                     if task.cancelling() > cancelling:
                         raise
             finally:
-                admitted.close()
-                semaphore.release()
+                if prepared is not None:
+                    prepared[0].close()
+                    prepared[3].release()
 
     @app.get("/v1/agents/codex/rate-limits", dependencies=[Auth])
     async def rate_limits() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        try:
+        if not settings.codex_enabled or (
+            time.monotonic() < app.state.codex_probe_expires
+            and not app.state.codex_healthy
+        ):
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "Codex is disabled or unavailable"
+            )
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
             async with (
-                _codex_slot(app) as lease,
                 asyncio.timeout(settings.max_timeout_seconds),
+                app.state.codex_usage_lock,
             ):
-                if not await _codex_available(app, lease=lease):
-                    raise HTTPException(  # ruff: ignore[raise-within-try]
-                        status.HTTP_503_SERVICE_UNAVAILABLE,
-                        "Codex is disabled or unavailable",
+                utility: asyncio.Semaphore = app.state.codex_utility_semaphore
+                if time.monotonic() < app.state.codex_usage_expires or (
+                    utility.locked() and app.state.codex_usage
+                ):
+                    return cast("dict[str, Any]", app.state.codex_usage)
+                async with _semaphore_slot(utility) as lease:
+                    if not await _codex_available(app, lease=lease):
+                        raise HTTPException(  # ruff: ignore[raise-within-try]
+                            status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "Codex is disabled or unavailable",
+                        )
+                    usage = await _await_codex(
+                        codex.read_rate_limits(settings.codex_bin), lease
                     )
-                return await _await_codex(
-                    codex.read_rate_limits(settings.codex_bin), lease
-                )
+                app.state.codex_usage = usage
+                app.state.codex_usage_expires = time.monotonic() + CODEX_USAGE_TTL
+                return usage
         except TimeoutError as exc:
             raise HTTPException(
                 status.HTTP_504_GATEWAY_TIMEOUT, "Codex rate limits timed out"
@@ -1052,9 +1093,12 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
         try:  # ruff: ignore[too-many-nested-blocks, too-many-statements-in-try-clause]
             async with asyncio.timeout(settings.max_timeout_seconds):
                 async with app.state.muse_usage_lock:
-                    if time.monotonic() < app.state.muse_usage_expires:
+                    utility: asyncio.Semaphore = app.state.muse_utility_semaphore
+                    if time.monotonic() < app.state.muse_usage_expires or (
+                        utility.locked() and app.state.muse_usage
+                    ):
                         return cast("dict[str, Any]", app.state.muse_usage)
-                    async with _muse_slot(app) as lease:
+                    async with _semaphore_slot(utility) as lease:
                         if not await _muse_available(app, lease=lease):
                             raise HTTPException(  # ruff: ignore[raise-within-try]
                                 status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1120,9 +1164,12 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             async with asyncio.timeout(settings.max_timeout_seconds):
                 async with app.state.agy_usage_lock:
-                    if time.monotonic() < app.state.agy_usage_expires:
+                    utility: asyncio.Semaphore = app.state.agy_utility_semaphore
+                    if time.monotonic() < app.state.agy_usage_expires or (
+                        utility.locked() and app.state.agy_usage
+                    ):
                         return cast("dict[str, Any]", app.state.agy_usage)
-                    async with _semaphore_slot(app.state.agy_semaphore) as lease:
+                    async with _semaphore_slot(utility) as lease:
                         if not await _agy_available(app, lease=lease):
                             raise HTTPException(  # ruff: ignore[raise-within-try]
                                 status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1389,6 +1436,18 @@ def create_app(
     app.state.runner = runner or SdkAgentRunner()
     app.state.semaphore = asyncio.Semaphore(settings.claude_max_concurrency)
     app.state.codex_semaphore = asyncio.Semaphore(settings.codex_max_concurrency)
+    for agent in ("claude", "codex", "muse", "agy"):
+        setattr(
+            app.state,
+            f"{agent}_utility_semaphore",
+            asyncio.Semaphore(UTILITY_CONCURRENCY),
+        )
+    app.state.claude_usage_lock = asyncio.Lock()
+    app.state.claude_usage_expires = 0.0
+    app.state.claude_usage = {}
+    app.state.codex_usage_lock = asyncio.Lock()
+    app.state.codex_usage_expires = 0.0
+    app.state.codex_usage = {}
     app.state.claude_probe_lock = asyncio.Lock()
     app.state.claude_probe_expires = 0.0
     app.state.claude_healthy = False

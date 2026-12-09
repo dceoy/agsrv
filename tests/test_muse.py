@@ -561,8 +561,10 @@ async def test_approval_failure_through_sdk(
     client.close.assert_awaited_once()
 
 
-def test_muse_probe_slot_429(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Probe slot exhaustion returns 429 via agents."""
+def test_muse_probe_ignores_busy_work_slots(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listing probe runs on the utility slot, never a 429 from work slots."""
     monkeypatch.setattr(muse, "probe", AsyncMock(return_value=True))
     app = create_app(
         Settings(api_key="key", workspace_root=Path(str(tmp_path)), muse_enabled=True)
@@ -570,7 +572,9 @@ def test_muse_probe_slot_429(tmp_path: object, monkeypatch: pytest.MonkeyPatch) 
     app.state.muse_semaphore = asyncio.Semaphore(0)
     client = TestClient(app)
     headers = {"Authorization": "Bearer key"}
-    assert client.get("/v1/agents", headers=headers).status_code == 429
+    response = client.get("/v1/agents", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["muse"]["healthy"] is True
 
 
 def test_muse_query_503_when_disabled(
@@ -1396,7 +1400,7 @@ async def test_queued_query_observes_negative_probe(
         assert not await main._muse_available(app)  # pyright: ignore[reportPrivateUsage]
         await started.wait()
         await cleanup.wait()
-        assert app.state.muse_semaphore.locked()
+        assert app.state.muse_utility_semaphore.locked()
         assert app.state.muse_healthy is False
     try:
         with pytest.raises(HTTPException) as exc:
@@ -1406,9 +1410,9 @@ async def test_queued_query_observes_negative_probe(
         release.set()
         for _ in range(20):
             await asyncio.sleep(0)
-            if not app.state.muse_semaphore.locked():
+            if not app.state.muse_utility_semaphore.locked():
                 break
-    assert not app.state.muse_semaphore.locked()
+    assert not app.state.muse_utility_semaphore.locked()
 
 
 def test_muse_unavailable_and_rate_timeout(
