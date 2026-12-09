@@ -177,7 +177,7 @@ workspace and ordinary CLI bookkeeping under <code>~/.claude</code>.</p>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="nt">"workspace_root"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/srv/workspaces"</span><span class="p">,</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="nt">"default_permission_mode"</span><span class="p">:</span><span class="w"> </span><span class="s2">"acceptEdits"</span><span class="p">,</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">  </span><span class="nt">"default_allowed_tools"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"Read"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Write"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Edit"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Bash"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Glob"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Grep"</span><span class="p">],</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="nt">"max_concurrency"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="nt">"max_concurrency"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span>
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">  </span><span class="nt">"auth_required"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span>
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">  </span><span class="nt">"sandbox_allowed_domains"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"api.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"codeload.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"uploads.github.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"raw.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"objects.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"release-assets.githubusercontent.com"</span><span class="p">,</span><span class="w"> </span><span class="s2">"pypi.org"</span><span class="p">,</span><span class="w"> </span><span class="s2">"files.pythonhosted.org"</span><span class="p">,</span><span class="w"> </span><span class="s2">"registry.npmjs.org"</span><span class="p">]</span>
 <a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="p">}</span>
@@ -315,7 +315,7 @@ additional handler that declines all approval requests. Rate limits use the
 typed <code>account/rateLimits/read</code> request (D2). For network access the adapter
 uses an explicit low-level sandbox policy; otherwise it uses SDK presets (D3).
 Set <code>AGSRV_CODEX_ENABLED</code> (default <code>true</code>), <code>AGSRV_CODEX_BIN</code> (optional SDK
-binary override), and <code>AGSRV_CODEX_MAX_CONCURRENCY</code> (default <code>2</code>). A disabled
+binary override), and <code>AGSRV_CODEX_MAX_CONCURRENCY</code> (default <code>4</code>). A disabled
 or unavailable backend returns 503 without affecting Claude.</p>
 <h3 id="muse-requests">Muse requests<a class="headerlink" href="#muse-requests" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="p">{</span><span class="w"> </span><span class="nt">"agent"</span><span class="p">:</span><span class="w"> </span><span class="s2">"muse"</span><span class="p">,</span><span class="w"> </span><span class="nt">"prompt"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Summarize this project"</span><span class="p">,</span><span class="w"> </span><span class="nt">"cwd"</span><span class="p">:</span><span class="w"> </span><span class="s2">"."</span><span class="p">,</span>
@@ -381,8 +381,8 @@ JSON-RPC error answering the prompt, is a terminal failure: 200 with
 after <code>session/cancel</code>; an incompatible handshake or a missing login is 503.
 Durable jobs persist the same envelope; their error codes add
 <code>agent_protocol_error</code>, <code>agent_unavailable</code> and <code>model_unsupported</code>. The
-backend is disabled by default (<code>AGSRV_AGY_ENABLED=false</code>) and defaults to two
-active turns across queries and jobs (<code>AGSRV_AGY_MAX_CONCURRENCY=2</code>).</p>
+backend is disabled by default (<code>AGSRV_AGY_ENABLED=false</code>) and defaults to four
+active turns across queries and jobs (<code>AGSRV_AGY_MAX_CONCURRENCY=4</code>).</p>
 <h2 id="get-v1agents"><code>GET /v1/agents</code><a class="headerlink" href="#get-v1agents" title="Permanent link">&para;</a></h2>
 <p>Returns <code>claude</code>, <code>codex</code>, <code>muse</code> and <code>agy</code> objects with <code>enabled</code>, <code>healthy</code>, <code>default_model</code>,
 and <code>supports</code> flags for <code>sandbox</code>, <code>network_access</code>, <code>rate_limits</code>, and
