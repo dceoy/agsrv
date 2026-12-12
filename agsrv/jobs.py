@@ -1,7 +1,8 @@
 """Durable single-worker job management for disconnected agent clients.
 
 The SQLite journal survives client turnover and process restarts. Execution is
-in-process and deliberately never replayed after an unclean server restart.
+in-process: a job that had started is never replayed after an unclean server
+restart, while one that never started is re-validated and scheduled again.
 Run exactly one ASGI worker for a given jobs database.
 """
 
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from agsrv.config import Settings
+    from agsrv.main import _SlotLease  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 TERMINAL = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
@@ -106,12 +108,6 @@ class JobManager:
         self.workspaces: set[Path] = set()
         self.lease_waiting: set[str] = set()
         self.workspace_condition = asyncio.Condition()
-        self.running_slots = asyncio.Semaphore(
-            settings.claude_max_concurrency
-            + settings.codex_max_concurrency
-            + settings.muse_max_concurrency
-            + settings.agy_max_concurrency
-        )
         self.started = False
         self.stopping = False
         self._lock_file: BinaryIO | None = None
@@ -304,19 +300,69 @@ class JobManager:
             or not idempotency_key.isprintable()
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Idempotency-Key")
+        payload = _canonical(body)
+        if len(payload.encode()) > self.app.state.settings.jobs_max_payload_bytes:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "job payload too large"
+            )
+        caller = _principal(authorization)
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        if idempotency_key is not None:
+            # A retained key answers a retry before any check of mutable state
+            # (policy, workspace), so a client can always recover its job ID.
+            with closing(self._connect()) as db:
+                self._gc(db)
+                db.commit()
+                replay = self._replay(db, caller, idempotency_key, digest)
+            if replay is not None:
+                return replay
         admitted = self.app.state.anchors.admit(
             self._validate(body), scratch=body.cwd is None
         )
         try:
-            return self._enqueue(body, authorization, idempotency_key, admitted)
+            return self._enqueue(
+                body, payload, caller, digest, idempotency_key, admitted
+            )
         except BaseException:
             admitted.close()
             raise
 
+    def _replay(
+        self,
+        db: sqlite3.Connection,
+        caller: str,
+        idempotency_key: str | None,
+        digest: str,
+    ) -> dict[str, Any] | None:
+        """Return the retained job for a key, if any.
+
+        Returns:
+            Accepted view of the retained job, or ``None`` for a new key.
+
+        Raises:
+            HTTPException: 409 if the key was used for a different payload.
+        """
+        if idempotency_key is None:
+            return None
+        existing = db.execute(
+            "SELECT job_id, payload_hash, status FROM jobs "
+            "WHERE caller=? AND idempotency_key=?",
+            (caller, idempotency_key),
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["payload_hash"] != digest:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "Idempotency-Key payload mismatch"
+            )
+        return self._accepted(existing["job_id"], existing["status"])
+
     def _enqueue(
         self,
         body: AnyRequest,
-        authorization: str | None,
+        payload: str,
+        caller: str,
+        digest: str,
         idempotency_key: str | None,
         admitted: Admitted,
     ) -> dict[str, Any]:
@@ -329,35 +375,17 @@ class JobManager:
             HTTPException: If validation or queue capacity checks fail.
         """
         cwd = admitted.path
-        payload = _canonical(body)
         settings: Settings = self.app.state.settings
-        if len(payload.encode()) > settings.jobs_max_payload_bytes:
-            raise HTTPException(
-                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "job payload too large"
-            )
-        caller = _principal(authorization)
-        digest = hashlib.sha256(payload.encode()).hexdigest()
         job_id = uuid4().hex
         created = _now()
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             self._gc(db)
-            existing = (
-                db.execute(
-                    "SELECT job_id, payload_hash, status FROM jobs "
-                    "WHERE caller=? AND idempotency_key=?",
-                    (caller, idempotency_key),
-                ).fetchone()
-                if idempotency_key is not None
-                else None
-            )
-            if existing is not None:
-                if existing["payload_hash"] != digest:
-                    raise HTTPException(
-                        status.HTTP_409_CONFLICT, "Idempotency-Key payload mismatch"
-                    )
+            # Re-checked atomically: a concurrent submission may have won.
+            replay = self._replay(db, caller, idempotency_key, digest)
+            if replay is not None:
                 admitted.close()  # a replay owns no turn
-                return self._accepted(existing["job_id"], existing["status"])
+                return replay
             check_space(settings, self.app.state.anchors, admitted)
             pending = db.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
@@ -454,14 +482,16 @@ class JobManager:
         with closing(self._connect()) as db:
             self._gc(db)
             db.commit()
+            # Result bodies can be large: never load or decode them here.
             rows = db.execute(
-                "SELECT * FROM jobs WHERE caller=? "
+                "SELECT job_id, agent, status, workspace, created_at, started_at, "
+                "finished_at, error_code, NULL AS result_json FROM jobs WHERE caller=? "
                 "AND (? IS NULL OR status=?) "
                 "ORDER BY created_at DESC LIMIT ?",
                 (caller, state, state, limit),
             ).fetchall()
         return {
-            "jobs": [{**self._public(row), "result": None} for row in rows],
+            "jobs": [self._public(row) for row in rows],
         }
 
     def cancel(self, job_id: str, authorization: str | None) -> dict[str, Any]:
@@ -537,51 +567,89 @@ class JobManager:
             )
             db.commit()
 
-    async def _acquire_workspace(
-        self, cwd: Path, *, wait: float | None = None, job_id: str | None = None
-    ) -> None:
-        """Take the workspace lease.
+    def _workspace_free(self, cwd: Path) -> bool:
+        return not any(
+            cwd.is_relative_to(active) or active.is_relative_to(cwd)
+            for active in self.workspaces
+        )
+
+    async def _acquire_workspace(self, cwd: Path, *, wait: float | None) -> None:
+        """Take the workspace lease for a synchronous query.
 
         Args:
             cwd: Workspace to lease.
             wait: Maximum seconds to wait; ``None`` waits until the caller's
                 own deadline.
-            job_id: Durable job to flag as lease-waiting while blocked.
 
         Raises:
             HTTPException: 409 ``workspace_busy`` if ``wait`` elapses.
         """
-
-        def free() -> bool:
-            return not any(
-                cwd.is_relative_to(active) or active.is_relative_to(cwd)
-                for active in self.workspaces
-            )
-
         async with self.workspace_condition:
-            if job_id is not None and not free():
-                self.lease_waiting.add(job_id)
+            # Check and claim in this task: before Python 3.12, wait_for() runs
+            # the check in another task, and a job could claim in between.
             try:
-                if wait is None:
-                    await self.workspace_condition.wait_for(free)
-                else:
-                    try:
-                        await asyncio.wait_for(
-                            self.workspace_condition.wait_for(free), wait
-                        )
-                    except TimeoutError:
-                        raise HTTPException(
-                            status.HTTP_409_CONFLICT,
-                            detail={
-                                "code": "workspace_busy",
-                                "message": "workspace is leased by another turn",
-                            },
-                            headers=RETRY_AFTER,
-                        ) from None
-            finally:
-                if job_id is not None:
-                    self.lease_waiting.discard(job_id)
+                async with asyncio.timeout(wait):
+                    await self.workspace_condition.wait_for(
+                        lambda: self._workspace_free(cwd)
+                    )
+            except TimeoutError:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "workspace_busy",
+                        "message": "workspace is leased by another turn",
+                    },
+                    headers=RETRY_AFTER,
+                ) from None
             self.workspaces.add(cwd)
+
+    def _semaphore(self, body: AnyRequest) -> asyncio.Semaphore:
+        """Return the agent concurrency slot pool shared with synchronous queries.
+
+        Returns:
+            The agent's semaphore.
+        """
+        state = self.app.state
+        if isinstance(body, QueryRequest):
+            return cast("asyncio.Semaphore", state.semaphore)
+        if isinstance(body, CodexQueryRequest):
+            return cast("asyncio.Semaphore", state.codex_semaphore)
+        if isinstance(body, AgyQueryRequest):
+            return cast("asyncio.Semaphore", state.agy_semaphore)
+        return cast("asyncio.Semaphore", state.muse_semaphore)
+
+    async def _acquire_turn(
+        self, body: AnyRequest, cwd: Path, job_id: str
+    ) -> _SlotLease:
+        """Take an agent slot and the workspace lease for a job.
+
+        A job never waits for one while holding the other. Holding the
+        workspace while waiting for a slot would deadlock against a synchronous
+        query that holds the slot while it waits for the workspace, and holding
+        a slot while waiting for the workspace would idle capacity that jobs
+        in other workspaces could use.
+
+        Returns:
+            The held slot; the workspace lease is held as well.
+        """
+        from agsrv.main import _SlotLease  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[import-outside-top-level]
+
+        semaphore = self._semaphore(body)
+        while True:
+            await semaphore.acquire()
+            # No await between the check and the claim, so no lock is needed.
+            if self._workspace_free(cwd):
+                self.workspaces.add(cwd)
+                return _SlotLease(semaphore)
+            semaphore.release()
+            async with self.workspace_condition:
+                self.lease_waiting.add(job_id)
+                try:
+                    await self.workspace_condition.wait_for(
+                        lambda: self._workspace_free(cwd)
+                    )
+                finally:
+                    self.lease_waiting.discard(job_id)
 
     async def _release_workspace(self, cwd: Path) -> None:
         async with self.workspace_condition:
@@ -600,81 +668,73 @@ class JobManager:
             await self._release_workspace(cwd)
 
     async def _execute_agy(
-        self, body: AgyQueryRequest, admitted: Admitted
+        self, body: AgyQueryRequest, admitted: Admitted, lease: _SlotLease
     ) -> dict[str, Any]:
         """Run an agy job; its slot follows a child that outlives the turn.
 
         Returns:
             The agy result envelope.
         """
-        from agsrv.main import _SlotLease  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[import-outside-top-level]
-
         settings: Settings = self.app.state.settings
-        # The same semaphore bounds agy queries: one account-wide limit.
-        semaphore: asyncio.Semaphore = self.app.state.agy_semaphore
-        await semaphore.acquire()
-        lease = _SlotLease(semaphore)
-        try:
-            async with (
-                turn_tmpdir(settings, self.app.state.anchors, admitted) as tmpdir,
-                idle_guard(settings.turn_idle_seconds),
-            ):
-                return await agy.run_agy(
-                    prompt=body.prompt,
-                    cwd=str(admitted.path),
-                    model=body.model or settings.agy_model,
-                    binary=settings.agy_bin,
-                    tmpdir=str(tmpdir),
-                    sandbox=body.sandbox,
-                    lease=lease,
-                )
-        finally:
-            if not lease.claimed:
-                lease.release()
+        async with (
+            turn_tmpdir(settings, self.app.state.anchors, admitted) as tmpdir,
+            idle_guard(settings.turn_idle_seconds),
+        ):
+            return await agy.run_agy(
+                prompt=body.prompt,
+                cwd=str(admitted.path),
+                model=body.model or settings.agy_model,
+                binary=settings.agy_bin,
+                tmpdir=str(tmpdir),
+                sandbox=body.sandbox,
+                lease=lease,
+            )
 
     async def _execute(
         self,
         body: AnyRequest,
         admitted: Admitted,
+        lease: _SlotLease,
     ) -> dict[str, Any]:
+        """Run a job turn in its already-held agent slot.
+
+        Returns:
+            The agent result envelope.
+
+        Raises:
+            RuntimeError: If the agent is disabled or unavailable.
+            agy.AgyUnavailableError: If agy is disabled.
+        """
         settings: Settings = self.app.state.settings
         anchors = self.app.state.anchors
         cwd = admitted.path
         idle = settings.turn_idle_seconds
         if isinstance(body, QueryRequest):
-            from agsrv.main import _claude_available, _SlotLease  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[import-outside-top-level]
+            from agsrv.main import _claude_available  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[import-outside-top-level]
 
-            semaphore: asyncio.Semaphore = self.app.state.semaphore
-            await semaphore.acquire()
-            lease = _SlotLease(semaphore)
-            try:
-                if not await _claude_available(self.app, lease=lease):
-                    msg = "Claude unavailable"
-                    raise RuntimeError(msg)
-                async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
-                    home = service_home() if body.sandbox else None
-                    options = build_options(body, settings, cwd, home, tmpdir)
-                    mark = new_turn_mark()
-                    options.env = {**options.env, TURN_MARK_ENV: mark}
-                    runner = self.app.state.runner
-                    stream = runner.stream(body.prompt, options)
-                    async with (
-                        idle_guard(idle, kill_mark=mark),
-                        aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
-                    ):
-                        result = await collect_result(
-                            messages, include_messages=body.include_messages
-                        )
-                return result.model_dump(mode="json")
-            finally:
-                if not lease.claimed:
-                    lease.release()
+            if not await _claude_available(self.app, lease=lease):
+                msg = "Claude unavailable"
+                raise RuntimeError(msg)
+            async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
+                home = service_home() if body.sandbox else None
+                options = build_options(body, settings, cwd, home, tmpdir)
+                mark = new_turn_mark()
+                options.env = {**options.env, TURN_MARK_ENV: mark}
+                runner = self.app.state.runner
+                stream = runner.stream(body.prompt, options)
+                async with (
+                    idle_guard(idle, kill_mark=mark),
+                    aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
+                ):
+                    result = await collect_result(
+                        messages, include_messages=body.include_messages
+                    )
+            return result.model_dump(mode="json")
         if isinstance(body, CodexQueryRequest):
             if not settings.codex_enabled:
                 msg = "Codex unavailable"
                 raise RuntimeError(msg)
             async with (
-                self.app.state.codex_semaphore,
                 turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 idle_guard(idle),
             ):
@@ -693,12 +753,11 @@ class JobManager:
             if not settings.agy_enabled:
                 msg = "agy unavailable"
                 raise agy.AgyUnavailableError(msg)
-            return await self._execute_agy(body, admitted)
+            return await self._execute_agy(body, admitted, lease)
         if not settings.muse_enabled:
             msg = "Muse unavailable"
             raise RuntimeError(msg)
         async with (
-            self.app.state.muse_semaphore,
             turn_tmpdir(settings, anchors, admitted) as tmpdir,
             idle_guard(idle),
         ):
@@ -712,25 +771,25 @@ class JobManager:
                 sandbox=body.sandbox,
             )
 
-    async def _run(  # ruff: ignore[complex-structure]
+    async def _run(  # ruff: ignore[complex-structure, too-many-branches]
         self,
         job_id: str,
         body: AnyRequest,
         admitted: Admitted,
     ) -> None:
         cwd = admitted.path
-        acquired = False
+        lease: _SlotLease | None = None
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             timeout = (
                 body.timeout_seconds or self.app.state.settings.max_timeout_seconds
             )
             async with asyncio.timeout(timeout):
-                await self._acquire_workspace(cwd, job_id=job_id)
-                acquired = True
-                async with self.running_slots:
-                    if not self._mark_running(job_id):
-                        return
-                    result = await self._execute(body, admitted)
+                # A job stays queued until it holds both its agent slot and its
+                # workspace, so a busy agent never blocks jobs for idle ones.
+                lease = await self._acquire_turn(body, cwd, job_id)
+                if not self._mark_running(job_id):
+                    return
+                result = await self._execute(body, admitted, lease)
             if result.get("is_error"):
                 self._finish(
                     job_id, "failed", result, result.get("error_code") or "agent_failed"
@@ -758,7 +817,9 @@ class JobManager:
             logger.exception("asynchronous agent job failed: %s", job_id)
             self._finish(job_id, "failed", None, "execution_failed")
         finally:
-            if acquired:
+            if lease is not None:
+                if not lease.claimed:
+                    lease.release()
                 await self._release_workspace(cwd)
 
     async def stop(self) -> None:
