@@ -893,3 +893,96 @@ def test_main_empty_cwd_repo_conflict_exits_2_without_request(
             assert rc == 2
             assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
     assert stub_server.requests == []
+
+
+def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
+    stub_server: _StubServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A flag where an option value belongs is a usage error (exit 2).
+
+    Typer would otherwise consume the flag as the value, read stdin via
+    ``--prompt-file -``, and submit work with a mangled option.
+    """
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--no-messages",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--idempotency-key",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    # Explicit ``--option=value`` literals stay valid values.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt=--help",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--help"
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--idempotency-key=--no-messages",
+        "--no-messages",
+    ])
+    assert rc == 0
+    last = stub_server.requests[-1]
+    assert last.headers["idempotency-key"] == "--no-messages"
+    assert json.loads(last.body)["include_messages"] is False
+
+    # ``--`` ends option scanning; the next token stays a positional.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job-status",
+        "--",
+        "--help",
+    ])
+    assert rc == 0
+    assert stub_server.requests[-1].path == "/v1/jobs/--help"

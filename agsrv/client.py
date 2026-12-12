@@ -18,7 +18,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import typer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_STDOUT_CHARS = 6000
@@ -85,6 +85,64 @@ app = typer.Typer(
     help="HTTP client CLI for agsrv.",
     no_args_is_help=True,
 )
+
+_VALUE_OPTIONS = frozenset({
+    "--agent",
+    "--allowed-tool",
+    "--api-key",
+    "--base-url",
+    "--codex-sandbox",
+    "--cwd",
+    "--effort",
+    "--env-file",
+    "--idempotency-key",
+    "--limit",
+    "--max-stdout-chars",
+    "--max-turns",
+    "--model",
+    "--out-file",
+    "--permission-mode",
+    "--poll-interval",
+    "--prompt",
+    "--prompt-file",
+    "--repo",
+    "--service-tier",
+    "--status",
+    "--timeout",
+    "--timeout-seconds",
+    "--wait-timeout",
+    "--workspace-root",
+})
+
+
+def find_missing_option_value(args: Sequence[str]) -> str | None:
+    """Find a value-taking option whose value is a following flag.
+
+    Typer/Click consumes the next token as the value even when it is a
+    recognized flag (for example ``--idempotency-key --no-messages``),
+    which can silently submit work with a mangled value. An explicit
+    ``--option=value`` token is never matched here, so literal values
+    such as ``--prompt=--help`` stay valid, as does ``--prompt-file -``.
+
+    Args:
+        args: Argument vector to scan (excluding the program name).
+
+    Returns:
+        The first option missing its value, or ``None`` when every
+            value-taking option is followed by a plain value.
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg in _VALUE_OPTIONS:
+            if index + 1 >= len(args) or args[index + 1].startswith("--"):
+                return arg
+            index += 2
+            continue
+        index += 1
+    return None
 
 
 class ClientError(Exception):

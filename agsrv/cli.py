@@ -49,6 +49,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit code (``0`` on success, non-zero on error).
     """
     args = list(sys.argv[1:] if argv is None else argv)
+    if missing := client.find_missing_option_value(args):
+        typer.echo(f"error: argument {missing}: expected one argument", err=True)
+        return 2
     code = 0
     try:
         app(args=args, prog_name="agsrv")
