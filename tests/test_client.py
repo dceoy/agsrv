@@ -751,12 +751,21 @@ def test_wait_for_job_times_out_at_exact_deadline(
     assert seen_timeouts == [2.0]
 
 
+class _ExplodingStdin:
+    """Stdin stand-in that fails the test if anything reads from it."""
+
+    def read(self, *_args: object) -> str:
+        msg = "stdin must not be read when option validation fails"
+        raise AssertionError(msg)
+
+
 def test_main_option_validation_and_click_errors(
     stub_server: _StubServer,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Mutually exclusive flags, missing prompt, and invalid args return non-zero."""
+    """Usage errors exit 2 before any input read; invalid args exit 2 too."""
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text("hello", encoding="utf-8")
 
@@ -771,7 +780,7 @@ def test_main_option_validation_and_click_errors(
         "--prompt-file",
         str(prompt_file),
     ])
-    assert rc == 1
+    assert rc == 2
     assert (
         "--prompt and --prompt-file are mutually exclusive" in capsys.readouterr().err
     )
@@ -783,7 +792,7 @@ def test_main_option_validation_and_click_errors(
         "--agent",
         "claude",
     ])
-    assert rc == 1
+    assert rc == 2
     assert "one of --prompt or --prompt-file is required" in capsys.readouterr().err
 
     rc = client.main([
@@ -799,8 +808,51 @@ def test_main_option_validation_and_click_errors(
         "--repo",
         "dceoy/agsrv",
     ])
-    assert rc == 1
+    assert rc == 2
     assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--cwd",
+        "myproj",
+        "--repo",
+        "dceoy/agsrv",
+    ])
+    assert rc == 2
+    assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--prompt-file",
+        "-",
+    ])
+    assert rc == 2
+    assert (
+        "--prompt and --prompt-file are mutually exclusive" in capsys.readouterr().err
+    )
+
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+    ])
+    assert rc == 2
+    assert "one of --prompt or --prompt-file is required" in capsys.readouterr().err
 
     rc = client.main(["query", "--agent", "invalid-agent", "--prompt", "hi"])
     assert rc == 2

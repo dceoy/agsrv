@@ -299,20 +299,41 @@ def request_json(
         conn.close()
 
 
-def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
+def _validate_turn_options(
+    prompt: str | None,
+    prompt_file: str | None,
+    cwd: str | None,
+    repo: str | None,
+) -> None:
+    """Reject conflicting or missing turn options as Typer usage errors.
+
+    Runs before any prompt input is read so an invocation that cannot
+    succeed never blocks on stdin, and exits with status 2 like other
+    usage errors instead of the request-failure status 1.
+
+    Raises:
+        typer.BadParameter: If prompt options conflict or are missing,
+            or if ``cwd`` and ``repo`` are both given.
+    """
     if prompt is not None and prompt_file is not None:
         msg = "--prompt and --prompt-file are mutually exclusive"
-        raise ClientError(msg)
+        raise typer.BadParameter(msg)
+    if prompt is None and prompt_file is None:
+        msg = "one of --prompt or --prompt-file is required"
+        raise typer.BadParameter(msg)
+    if cwd and repo:
+        msg = "--cwd and --repo are mutually exclusive"
+        raise typer.BadParameter(msg)
+
+
+def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
     if prompt is not None:
         text = prompt
-    elif prompt_file is None:
-        msg = "one of --prompt or --prompt-file is required"
-        raise ClientError(msg)
     elif prompt_file == "-":
         text = sys.stdin.read()
     else:
         try:
-            text = Path(prompt_file).read_text(encoding="utf-8")
+            text = Path(cast("str", prompt_file)).read_text(encoding="utf-8")
         except OSError as exc:
             msg = f"cannot read prompt file {prompt_file}: {exc}"
             raise ClientError(msg) from exc
@@ -323,9 +344,6 @@ def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
 
 
 def _resolve_cwd(opts: _TurnOptions, workspace_root: str | None) -> str | None:
-    if opts.repo and opts.cwd:
-        msg = "--cwd and --repo are mutually exclusive"
-        raise ClientError(msg)
     if opts.repo:
         return resolve_repo_cwd(opts.repo, workspace_root)
     return opts.cwd
@@ -729,6 +747,7 @@ def cmd_query(  # ruff: ignore[too-many-arguments, too-many-positional-arguments
     ] = False,
 ) -> None:
     """Run a synchronous POST /v1/query turn."""
+    _validate_turn_options(prompt, prompt_file, cwd, repo)
     turn_opts = _TurnOptions(
         agent=agent,
         prompt=prompt,
@@ -864,6 +883,7 @@ def cmd_job(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     ] = None,
 ) -> None:
     """Submit an asynchronous POST /v1/jobs job."""
+    _validate_turn_options(prompt, prompt_file, cwd, repo)
     turn_opts = _TurnOptions(
         agent=agent,
         prompt=prompt,
