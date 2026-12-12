@@ -212,8 +212,22 @@ it) as the key instead.</p>
   <code>bwrap-userns-restrict</code> AppArmor profile, the sandbox's seccomp helper cannot
   start, so <code>sandbox: true</code> requests fail until the host policy is adjusted
   (for example with a dedicated, AppArmor-profiled copy of <code>bwrap</code> placed first
-  on the service <code>PATH</code>). Do not weaken this by disabling the sandbox checks.</li>
+  on the service <code>PATH</code>). Do not weaken this by disabling the sandbox checks.
+  A ready-to-use AppArmor profile and installer are provided under
+  <code>contrib/apparmor/</code>:</li>
 </ul>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>sudo<span class="w"> </span>./contrib/apparmor/install-agsrv-bwrap.sh<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>--user<span class="w"> </span>agsrv<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span>--env-file<span class="w"> </span>/etc/agsrv.env<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span>--service<span class="w"> </span>agsrv.service<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">  </span>--health-url<span class="w"> </span>http://127.0.0.1:8000/health
+</code></pre></div>
+<p>The installer copies <code>bwrap</code> to <code>/usr/local/libexec/agsrv-bwrap/bwrap</code>
+  with mode <code>0750</code> owned by <code>root:&lt;service-user-group&gt;</code>, so only the
+  service account can execute the unconfined, user-namespace-capable copy;
+  other local users keep the host's restrictive <code>bwrap-userns-restrict</code>
+  mediation. The trade-off is that only processes running as that user (or
+  in its group) can use the dedicated copy.</p>
 <p>Before deployment, run an acceptance probe with the default (sandboxed) run:</p>
 <ol>
 <li>Verify <code>AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS</code> permits only required hosts.</li>
@@ -240,15 +254,21 @@ retention is 24 hours. All holders of the same bearer token can inspect jobs
 created with that token; do not share credentials across untrusted tenants.</p>
 <h3 id="client-smoke-test">Client smoke test<a class="headerlink" href="#client-smoke-test" title="Permanent link">&para;</a></h3>
 <p>From the client machine (here via an SSH tunnel on <code>localhost:8000</code>):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>curl<span class="w"> </span>-sS<span class="w"> </span>http://localhost:8000/health
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>curl<span class="w"> </span>-sS<span class="w"> </span>http://localhost:8000/v1/info<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer </span><span class="nv">$AGSRV_API_KEY</span><span class="s2">"</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>curl<span class="w"> </span>-sS<span class="w"> </span>http://localhost:8000/v1/query<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer </span><span class="nv">$AGSRV_API_KEY</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">  </span>-H<span class="w"> </span><span class="s2">"Content-Type: application/json"</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"agent": "claude", "prompt": "Reply with the single word: pong", "max_turns": 1}'</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>curl<span class="w"> </span>-sS<span class="w"> </span>http://localhost:8000/health
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>curl<span class="w"> </span>-sS<span class="w"> </span>http://localhost:8000/v1/info<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer </span><span class="nv">$AGSRV_API_KEY</span><span class="s2">"</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>curl<span class="w"> </span>-sS<span class="w"> </span>http://localhost:8000/v1/query<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">  </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer </span><span class="nv">$AGSRV_API_KEY</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="w">  </span>-H<span class="w"> </span><span class="s2">"Content-Type: application/json"</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"agent": "claude", "prompt": "Reply with the single word: pong", "max_turns": 1}'</span>
 </code></pre></div>
 <p>A <code>200</code> response with <code>"result": "pong"</code> confirms authentication, Claude
-credentials, and the SDK/CLI path all work.</p></div>
+credentials, and the SDK/CLI path all work.</p>
+<p>You can also use the bundled stdlib-only CLI (<code>agsrv-client</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">AGSRV_BASE_URL</span><span class="o">=</span>http://127.0.0.1:8000
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv-client<span class="w"> </span>health
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv-client<span class="w"> </span>info
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv-client<span class="w"> </span>query<span class="w"> </span>--agent<span class="w"> </span>claude<span class="w"> </span>--prompt<span class="w"> </span><span class="s2">"Reply with the single word: pong"</span><span class="w"> </span>--max-turns<span class="w"> </span><span class="m">1</span>
+</code></pre></div></div>
             </div>
         </div>
 
