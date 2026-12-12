@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 import claude_agent_sdk
 
 if TYPE_CHECKING:
+    from claude_agent_sdk import SdkPluginConfig
+
     from agsrv.config import Settings
 
 SANDBOX_DENIED_ENV_VARS = (
@@ -141,14 +143,58 @@ def prepare_sandbox_cache(home: Path) -> Path:
     """
     cache = sandbox_cache_dir(home)
     try:
-        _ensure_dir(cache.parent)
-        _check_parent_not_writable(cache.parent)
-        _ensure_dir(cache)
-        _tighten(cache)
+        _private_dir(cache)
     except OSError as exc:
         msg = "sandbox unavailable: cache directory setup failed"
         raise SandboxSetupError(msg) from exc
     return cache
+
+
+def _private_dir(path: Path) -> None:
+    """Create or verify an owned 0o700 ``path`` under an owned, safe parent."""
+    _ensure_dir(path.parent)
+    _check_parent_not_writable(path.parent)
+    _ensure_dir(path)
+    _tighten(path)
+
+
+def prepare_skills_plugin(home: Path) -> SdkPluginConfig | None:
+    """Expose the owner's ``~/.claude/skills`` as a skills-only local plugin.
+
+    The CLI reads ``~/.claude/skills`` only through the ``user`` setting
+    source, which would also load hooks, plugins, permission rules, env and
+    model from ``~/.claude/settings.json``. A plugin root holding nothing but a
+    ``skills`` symlink loads the skills alone, as ``user:<name>``. The root
+    sits outside every sandbox-writable path, so a run cannot plant hooks or
+    other plugin components in it.
+
+    Args:
+        home: Absolute home directory of the server user.
+
+    Returns:
+        Plugin config, or ``None`` if the owner has no skills directory.
+
+    Raises:
+        SandboxSetupError: If the plugin root is unsafe or has other content.
+    """
+    skills = home / ".claude" / "skills"
+    if not skills.is_dir():
+        return None
+    root = home / ".cache" / "agsrv-skills" / "user"
+    link = root / "skills"
+    try:
+        _private_dir(root.parent)
+        _private_dir(root)
+        with suppress(FileExistsError):
+            link.symlink_to(skills)
+        expected = list(root.iterdir()) == [link] and link.readlink() == skills
+    except OSError as exc:
+        msg = "skills plugin unavailable: plugin directory setup failed"
+        raise SandboxSetupError(msg) from exc
+    if not expected:
+        msg = "skills plugin unavailable: plugin directory has unexpected content"
+        raise SandboxSetupError(msg)
+    return {"type": "local", "path": str(root)}
 
 
 def sandbox_cache_dir(home: Path) -> Path:

@@ -428,6 +428,10 @@ the precise health definitions.
   or MCP servers from those settings cannot leak into a run. Auto memory is
   disabled (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), and MCP configuration is
   strict and isolated. Managed policy settings and `~/.claude.json` still load.
+  Sandboxed runs can invoke the owner's skills in `~/.claude/skills` (as
+  `user:<name>`): they load through a skills-only local plugin at
+  `~/.cache/agsrv-skills/user` (a single `skills` symlink, outside every
+  sandbox-writable path), not through user settings. Requests cannot add skills.
   The default system prompt is the Claude Code preset. What still persists after
   a run: files the agent creates or edits in the workspace, and ordinary CLI
   bookkeeping under `~/.claude`.

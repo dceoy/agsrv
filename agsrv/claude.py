@@ -29,6 +29,7 @@ from agsrv.sandbox import (
     build_sandbox_settings,
     bundled_cli_path,
     prepare_sandbox_cache,
+    prepare_skills_plugin,
     sandbox_env,
     service_home,
 )
@@ -232,7 +233,8 @@ def build_options(
         ),
         # Stateless and hermetic runs: the CLI must not persist a resumable
         # session transcript, and host/project settings (hooks, MCP servers,
-        # permission rules) must not leak into runs.
+        # permission rules) must not leak into runs. Sandboxed runs get owner
+        # skills via a skills-only plugin instead (see prepare_skills_plugin).
         "setting_sources": [],
         "extra_args": {"no-session-persistence": None},
         "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
@@ -254,6 +256,9 @@ def build_options(
         home = home or service_home()
         kwargs["cli_path"] = bundled_cli_path()
         prepare_sandbox_cache(home)
+        plugin = prepare_skills_plugin(home)
+        if plugin is not None:
+            kwargs["plugins"] = [plugin]
         kwargs["sandbox"] = build_sandbox_settings(settings, home)
         kwargs["env"] = {**kwargs["env"], **sandbox_env(home, tmpdir)}
     return ClaudeAgentOptions(**kwargs)

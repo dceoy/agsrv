@@ -48,6 +48,7 @@ from agsrv.sandbox import (
     build_sandbox_settings,
     bundled_cli_path,
     prepare_sandbox_cache,
+    prepare_skills_plugin,
     sandbox_cache_dir,
     sandbox_env,
     service_home,
@@ -1366,10 +1367,76 @@ def test_sandbox_default_enabled(
     cache = sandbox_cache_dir(sbx.home)
     assert cache.is_dir()
     assert cache.stat().st_mode & 0o777 == 0o700
+    assert runner.options.plugins == []
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def owner_skills(sbx: SandboxEnv) -> Path:
+    """Install owner skills the way the host does: ``~/.claude/skills`` symlink.
+
+    Returns:
+        The ``~/.claude/skills`` path.
+    """
+    store = sbx.home / ".agents" / "skills" / "pr-loop"
+    store.mkdir(parents=True)
+    (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+    skills = sbx.home / ".claude" / "skills"
+    skills.parent.mkdir()
+    skills.symlink_to(store.parent)
+    return skills
+
+
+def test_sandbox_loads_owner_skills_plugin(sbx: SandboxEnv) -> None:
+    """Owner skills load as a skills-only plugin; user settings stay off."""
+    skills = owner_skills(sbx)
+    settings = make_settings(sbx.workspace)
+    client, runner = client_for(settings)
+    for _ in range(2):  # idempotent across runs
+        response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+        assert response.status_code == 200
+        options = runner.options
+        assert options is not None
+        root = sbx.home / ".cache" / "agsrv-skills" / "user"
+        assert options.plugins == [{"type": "local", "path": str(root)}]
+        assert options.setting_sources == []
+        assert options.skills is None
+        assert options.allowed_tools == list(settings.claude_allowed_tools)
+        assert options.strict_mcp_config is True
+        assert options.settings is None
+        assert options.sandbox == build_sandbox_settings(settings, sbx.home)
+        assert list(root.iterdir()) == [root / "skills"]
+        assert (root / "skills").readlink() == skills
+        assert (root / "skills" / "pr-loop" / "SKILL.md").is_file()
+        for path in (root, root.parent):
+            assert path.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("tamper", ["extra", "retarget", "not_link"])
+def test_skills_plugin_rejects_tampering(sbx: SandboxEnv, tamper: str) -> None:
+    """A plugin root with anything but the expected symlink fails closed."""
+    skills = owner_skills(sbx)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    assert prepare_skills_plugin(sbx.home) == {"type": "local", "path": str(root_dir)}
+    link = root_dir / "skills"
+    if tamper == "extra":
+        (root_dir / "hooks").mkdir()
+    else:
+        link.unlink()
+        if tamper == "retarget":
+            link.symlink_to(skills.parent)
+        else:
+            link.mkdir()
+    with pytest.raises(SandboxSetupError, match="skills plugin unavailable"):
+        prepare_skills_plugin(sbx.home)
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 503
+    assert runner.stream_calls == 0
 
 
 def test_sandbox_explicit_opt_out(sbx: SandboxEnv) -> None:
     """Verify explicit sandbox=false does not configure sandbox options."""
+    owner_skills(sbx)
     client, runner = sbx_client(sbx)
     response = client.post(
         "/v1/query",
@@ -1381,6 +1448,8 @@ def test_sandbox_explicit_opt_out(sbx: SandboxEnv) -> None:
     assert runner.options.sandbox is None
     assert runner.options.cli_path is None
     assert "XDG_CACHE_HOME" not in runner.options.env
+    assert runner.options.plugins == []
+    assert not (sbx.home / ".cache").exists()
 
 
 @pytest.mark.parametrize("path", ["/v1/query"])
