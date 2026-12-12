@@ -1,0 +1,8 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agsrv_bwrap /usr/local/libexec/agsrv-bwrap/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/agsrv_bwrap>
+}

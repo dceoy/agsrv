@@ -104,6 +104,16 @@ Claude runs use the fail-closed CLI Bash sandbox by default. Explicit
   start, so `sandbox: true` requests fail until the host policy is adjusted
   (for example with a dedicated, AppArmor-profiled copy of `bwrap` placed first
   on the service `PATH`). Do not weaken this by disabling the sandbox checks.
+  A ready-to-use AppArmor profile and installer are provided under
+  `contrib/apparmor/`:
+
+  ```sh
+  sudo ./contrib/apparmor/install-agsrv-bwrap.sh \
+    --user agsrv \
+    --env-file /etc/agsrv.env \
+    --service agsrv.service \
+    --health-url http://127.0.0.1:8000/health
+  ```
 
 Before deployment, run an acceptance probe with the default (sandboxed) run:
 
@@ -147,3 +157,12 @@ curl -sS http://localhost:8000/v1/query \
 
 A `200` response with `"result": "pong"` confirms authentication, Claude
 credentials, and the SDK/CLI path all work.
+
+You can also use the bundled stdlib-only CLI (`agsrv-client`):
+
+```sh
+export AGSRV_BASE_URL=http://127.0.0.1:8000
+uv run agsrv-client health
+uv run agsrv-client info
+uv run agsrv-client query --agent claude --prompt "Reply with the single word: pong" --max-turns 1
+```

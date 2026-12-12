@@ -29,6 +29,9 @@ classifiers = [
   "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
 ]
 
+[project.scripts]
+agsrv-client = "agsrv.client:main"
+
 [project.urls]
 Repository = "https://github.com/dceoy/agsrv.git"
 

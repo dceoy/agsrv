@@ -63,6 +63,18 @@ curl -sS https://agsrv.example.net/v1/jobs \
 # Poll GET /v1/jobs/<job_id> from a replacement VM using the same bearer key.
 ```
 
+Or use the bundled stdlib-only CLI (`agsrv-client`), which reads
+`AGSRV_BASE_URL` and `AGSRV_API_KEY` (or `--env-file`), generates deterministic
+`Idempotency-Key` headers for jobs, supports `--out-file` for full JSON output,
+and polls durable jobs with `job-wait`:
+
+```sh
+export AGSRV_BASE_URL=https://agsrv.example.net
+uv run agsrv-client agents
+uv run agsrv-client job --agent claude --cwd myproject --prompt "Summarize README.md"
+uv run agsrv-client job-wait <job_id>
+```
+
 ## Configuration
 
 Start with three settings. `AGSRV_TMP_STAGING_DIRS` is mandatory since 0.4.0
