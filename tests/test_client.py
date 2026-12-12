@@ -766,6 +766,8 @@ def test_main_option_validation_and_click_errors(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Usage errors exit 2 before any input read; invalid args exit 2 too."""
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text("hello", encoding="utf-8")
 
@@ -865,6 +867,8 @@ def test_main_empty_cwd_repo_conflict_exits_2_without_request(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Empty --cwd/--repo values still conflict in job and query (exit 2)."""
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr("sys.stdin", _ExplodingStdin())
     permutations = [("work", ""), ("", "dceoy/agsrv")]
     for command in ("job", "query"):
