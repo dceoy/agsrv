@@ -44,7 +44,7 @@ sudo install -d -m 755 -o "$USER" /srv/workspaces
 sudo install -d -m 700 -o "$USER" /var/lib/agsrv/stage
 export AGSRV_TMP_STAGING_DIRS=/srv/workspaces=/var/lib/agsrv/stage
 export ANTHROPIC_API_KEY=...   # or log in with `claude` as the server user
-uv run agsrv-server
+uv run agsrv server
 ```
 
 Client (another machine, via TLS or a private network):
@@ -63,7 +63,7 @@ curl -sS https://agsrv.example.net/v1/jobs \
 # Poll GET /v1/jobs/<job_id> from a replacement VM using the same bearer key.
 ```
 
-Or use the bundled Typer CLI (`agsrv-client`), which reads
+Or use the bundled Typer CLI (`agsrv client`), which reads
 `AGSRV_BASE_URL` and `AGSRV_API_KEY` (or `--env-file`), generates a fresh
 random `Idempotency-Key` for each job (echoed to stderr; pass
 `--idempotency-key` to reuse one across retries of one submission), supports
@@ -71,9 +71,9 @@ random `Idempotency-Key` for each job (echoed to stderr; pass
 
 ```sh
 export AGSRV_BASE_URL=https://agsrv.example.net
-uv run agsrv-client agents
-uv run agsrv-client job --agent claude --cwd myproject --prompt "Summarize README.md"
-uv run agsrv-client job-wait <job_id>
+uv run agsrv client agents
+uv run agsrv client job --agent claude --cwd myproject --prompt "Summarize README.md"
+uv run agsrv client job-wait <job_id>
 ```
 
 ## Configuration
@@ -481,7 +481,7 @@ Requirements: Python 3.11–3.14 and [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/dceoy/agsrv.git
 cd agsrv
 uv sync
-uv run agsrv-server
+uv run agsrv server
 ```
 
 Since 0.4.0 the last command needs `AGSRV_TMP_STAGING_DIRS` set first — see

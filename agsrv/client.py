@@ -18,7 +18,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import typer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_STDOUT_CHARS = 6000
@@ -81,7 +81,7 @@ _sleep = time.sleep
 _monotonic = time.monotonic
 
 app = typer.Typer(
-    name="agsrv-client",
+    name="client",
     help="HTTP client CLI for agsrv.",
     no_args_is_help=True,
 )
@@ -578,7 +578,7 @@ def _callback(
         ),
     ] = DEFAULT_STDOUT_CHARS,
 ) -> None:
-    """Configure shared agsrv-client options."""
+    """Configure shared client options."""
     ctx.obj = _GlobalOptions(
         base_url=base_url,
         api_key=api_key,
@@ -1022,21 +1022,3 @@ def cmd_job_cancel(
         return resp, resp.status < HTTP_ERROR_MIN
 
     _execute(ctx, "job-cancel", _run)
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the ``agsrv-client`` CLI.
-
-    Args:
-        argv: Optional argument vector (defaults to ``sys.argv[1:]``).
-
-    Returns:
-        Process exit code (``0`` on success, ``1`` on HTTP or client error).
-    """
-    args = list(sys.argv[1:] if argv is None else argv)
-    code = 0
-    try:
-        app(args=args, prog_name="agsrv-client")
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
-    return code
