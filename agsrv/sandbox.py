@@ -170,11 +170,16 @@ def _skills_overlap_writable(
 ) -> bool:
     """Return whether the resolved skill store or a skill in it is writable."""
     store = skills.resolve()
-    candidates = [store, *(entry.resolve() for entry in store.iterdir())]
     writable = [
         sandbox_cache_dir(home).resolve(),
         *(root.resolve() for root in writable_roots),
     ]
+    if any(_overlaps(store, root) for root in writable):
+        return True
+    candidates = [store]
+    for entry in store.iterdir():
+        resolved = entry.resolve()
+        candidates += [resolved, (resolved / "SKILL.md").resolve()]
     return any(
         _overlaps(candidate, root) for candidate in candidates for root in writable
     )
@@ -209,9 +214,9 @@ def prepare_skills_plugin(
         home: Absolute home directory of the server user.
         writable_roots: Additional sandbox-writable roots (the workspace
             root); the sandbox cache always counts as writable. If the
-            resolved skill store, or any skill in it, overlaps a writable
-            root, a run could rewrite skills that later runs load, so the
-            plugin is skipped.
+            resolved skill store, any skill in it, or any skill's resolved
+            ``SKILL.md`` overlaps a writable root, a run could rewrite skills
+            that later runs load, so the plugin is skipped.
 
     Returns:
         Plugin config, or ``None`` if the owner has no skills directory or

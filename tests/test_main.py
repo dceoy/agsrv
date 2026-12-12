@@ -1434,7 +1434,10 @@ def test_skills_plugin_rejects_tampering(sbx: SandboxEnv, tamper: str) -> None:
     assert runner.stream_calls == 0
 
 
-@pytest.mark.parametrize("placement", ["workspace-store", "workspace-entry", "cache"])
+@pytest.mark.parametrize(
+    "placement",
+    ["workspace-store", "workspace-entry", "workspace-skill-file", "cache"],
+)
 def test_skills_plugin_skips_writable_store(sbx: SandboxEnv, placement: str) -> None:
     """Skills backed by a writable path are not loaded as a plugin."""
     if placement == "workspace-entry":
@@ -1443,6 +1446,13 @@ def test_skills_plugin_skips_writable_store(sbx: SandboxEnv, placement: str) -> 
         linked.mkdir()
         (linked / "SKILL.md").write_text("---\nname: linked\n---\n")
         (skills.resolve() / "linked").symlink_to(linked, target_is_directory=True)
+    elif placement == "workspace-skill-file":
+        skills = owner_skills(sbx)
+        linked_file = sbx.workspace / "SKILL.md"
+        linked_file.write_text("---\nname: review\n---\n")
+        review = skills.resolve() / "review"
+        review.mkdir()
+        (review / "SKILL.md").symlink_to(linked_file)
     else:
         base = (
             sbx.workspace / "skills-store"
@@ -1457,6 +1467,36 @@ def test_skills_plugin_skips_writable_store(sbx: SandboxEnv, placement: str) -> 
         skills.symlink_to(base, target_is_directory=True)
     assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
     assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_unreadable_overlapping_store_without_listing(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An overlapping store is skipped without listing it, so it cannot fail closed."""
+    base = sbx.workspace / "skills-store"
+    store = base / "pr-loop"
+    store.mkdir(parents=True)
+    (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+    skills = sbx.home / ".claude" / "skills"
+    skills.parent.mkdir(parents=True)
+    skills.symlink_to(base, target_is_directory=True)
+    resolved_store = skills.resolve()
+    real_iterdir = Path.iterdir
+
+    def fail_iterdir(self: Path) -> Iterator[Path]:
+        """Fail listing the overlapping store, as an unreadable directory would."""
+        if self == resolved_store:
+            msg = "Permission denied"
+            raise PermissionError(msg)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fail_iterdir)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
     client, runner = sbx_client(sbx)
     response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
     assert response.status_code == 200
