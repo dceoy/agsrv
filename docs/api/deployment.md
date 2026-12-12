@@ -12,7 +12,7 @@ uv sync
 mkdir -p ~/.agsrv-stage && chmod 700 ~/.agsrv-stage
 AGSRV_ALLOW_UNAUTHENTICATED=true \
 AGSRV_TMP_STAGING_DIRS="$PWD=$HOME/.agsrv-stage" \
-  uv run uvicorn agsrv.main:app --host 127.0.0.1 --port 8000
+  uv run agsrv server
 ```
 
 The key (here `$PWD`) must contain the workspace root; if you set
@@ -46,7 +46,7 @@ it) as the key instead.
    ANTHROPIC_API_KEY=sk-ant-...
    ```
 
-5. Run uvicorn on loopback or a private interface, and expose it only through
+5. Run `agsrv server` on loopback or a private interface, and expose it only through
    TLS (a reverse proxy) or a private network such as Tailscale or an SSH
    tunnel (`ssh -L 8000:127.0.0.1:8000 server`).
 
@@ -72,7 +72,7 @@ After=network-online.target
 User=agsrv
 WorkingDirectory=/opt/agsrv
 EnvironmentFile=/etc/agsrv.env
-ExecStart=/opt/agsrv/.venv/bin/uvicorn agsrv.main:app --host 127.0.0.1 --port 8000
+ExecStart=/opt/agsrv/.venv/bin/agsrv server --host 127.0.0.1 --port 8000
 Restart=on-failure
 NoNewPrivileges=true
 
@@ -165,11 +165,11 @@ curl -sS http://localhost:8000/v1/query \
 A `200` response with `"result": "pong"` confirms authentication, Claude
 credentials, and the SDK/CLI path all work.
 
-You can also use the bundled stdlib-only CLI (`agsrv-client`):
+You can also use the bundled Typer CLI (`agsrv client`):
 
 ```sh
 export AGSRV_BASE_URL=http://127.0.0.1:8000
-uv run agsrv-client health
-uv run agsrv-client info
-uv run agsrv-client query --agent claude --prompt "Reply with the single word: pong" --max-turns 1
+uv run agsrv client health
+uv run agsrv client info
+uv run agsrv client query --agent claude --prompt "Reply with the single word: pong" --max-turns 1
 ```

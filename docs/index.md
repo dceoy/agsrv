@@ -22,7 +22,7 @@ Python SDKs.
 
 ```sh
 uv sync
-uv run uvicorn agsrv.main:app --host 127.0.0.1 --port 8000
+uv run agsrv server
 ```
 
 Since 0.4.0 the last command needs `AGSRV_TMP_STAGING_DIRS` set first — see

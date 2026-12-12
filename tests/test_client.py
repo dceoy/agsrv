@@ -1,10 +1,11 @@
-"""Tests for the stdlib-only agsrv.client CLI."""
+"""Tests for the Typer agsrv.client CLI."""
 
 from __future__ import annotations
 
 import http.client
 import io
 import json
+import re
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agsrv import client
+from agsrv import cli, client
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -109,6 +110,11 @@ def stub_server() -> Iterator[_StubServer]:
         yield server
     finally:
         server.close()
+
+
+def _run_client(args: list[str]) -> int:
+    """Invoke ``agsrv client <args>`` via the top-level CLI entry point."""
+    return cli.main(["client", *args])
 
 
 def test_http_response_json_valid_and_invalid() -> None:
@@ -235,27 +241,27 @@ def test_main_simple_endpoints_and_env_file(
     )
 
     stub_server.enqueue(200, {"status": "ok"})
-    assert client.main(["--env-file", str(env_file), "health"]) == 0
+    assert _run_client(["--env-file", str(env_file), "health"]) == 0
     assert "HTTP 200" in capsys.readouterr().out
     assert "authorization" not in stub_server.requests[-1].headers
 
     stub_server.enqueue(503, {"detail": "down"})
-    assert client.main(["--env-file", str(env_file), "health"]) == 1
+    assert _run_client(["--env-file", str(env_file), "health"]) == 1
     capsys.readouterr()
 
-    stub_server.enqueue(200, {"version": "0.7.4"})
-    assert client.main(["--env-file", str(env_file), "info"]) == 0
+    stub_server.enqueue(200, {"version": "0.8.0"})
+    assert _run_client(["--env-file", str(env_file), "info"]) == 0
     assert stub_server.requests[-1].path == "/v1/info"
     assert stub_server.requests[-1].headers["authorization"] == "Bearer from-file"
     capsys.readouterr()
 
     stub_server.enqueue(200, {"claude": {"enabled": True}})
-    assert client.main(["--env-file", str(env_file), "agents"]) == 0
+    assert _run_client(["--env-file", str(env_file), "agents"]) == 0
     assert stub_server.requests[-1].path == "/v1/agents"
     capsys.readouterr()
 
     stub_server.enqueue(200, {"available": True})
-    assert client.main(["--env-file", str(env_file), "rate-limits", "claude"]) == 0
+    assert _run_client(["--env-file", str(env_file), "rate-limits", "claude"]) == 0
     assert stub_server.requests[-1].path == "/v1/agents/claude/rate-limits"
     capsys.readouterr()
 
@@ -272,7 +278,7 @@ def test_main_query_all_agents_and_prompt_sources(
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text("inspect repo", encoding="utf-8")
     stub_server.enqueue(200, {"agent": "claude", "result": "ok"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "--api-key",
@@ -326,7 +332,7 @@ def test_main_query_all_agents_and_prompt_sources(
 
     monkeypatch.setattr("sys.stdin", io.StringIO("from stdin"))
     stub_server.enqueue(200, {"agent": "codex", "result": "ok"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "query",
@@ -361,7 +367,7 @@ def test_main_query_all_agents_and_prompt_sources(
 
     stub_server.enqueue(200, {"agent": "codex", "result": "ok"})
     assert (
-        client.main([
+        _run_client([
             "--base-url",
             stub_server.base_url,
             "query",
@@ -376,7 +382,7 @@ def test_main_query_all_agents_and_prompt_sources(
 
     stub_server.enqueue(200, {"agent": "claude", "result": "ok"})
     assert (
-        client.main([
+        _run_client([
             "--base-url",
             stub_server.base_url,
             "query",
@@ -390,7 +396,7 @@ def test_main_query_all_agents_and_prompt_sources(
 
     stub_server.enqueue(200, {"agent": "muse", "result": "ok"})
     assert (
-        client.main([
+        _run_client([
             "--base-url",
             stub_server.base_url,
             "query",
@@ -414,7 +420,7 @@ def test_main_query_all_agents_and_prompt_sources(
 
     stub_server.enqueue(200, {"agent": "agy", "result": "ok"})
     assert (
-        client.main([
+        _run_client([
             "--base-url",
             stub_server.base_url,
             "query",
@@ -434,7 +440,7 @@ def test_main_prompt_errors(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Missing prompt file or empty prompt exits 1 with an error on stderr."""
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "query",
@@ -446,7 +452,7 @@ def test_main_prompt_errors(
     assert rc == 1
     assert "cannot read prompt file" in capsys.readouterr().err
 
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "query",
@@ -468,7 +474,7 @@ def test_out_file_truncation_and_non_json(
     big_payload = {"result": "x" * 200}
     out_file = tmp_path / "sub" / "resp.json"
     stub_server.enqueue(200, big_payload)
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "--out-file",
@@ -483,7 +489,7 @@ def test_out_file_truncation_and_non_json(
     assert json.loads(out_file.read_text(encoding="utf-8")) == big_payload
 
     stub_server.enqueue(200, "plain-text-body", content_type="text/plain")
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "--max-stdout-chars",
@@ -494,7 +500,7 @@ def test_out_file_truncation_and_non_json(
     assert "plain-text-body" in capsys.readouterr().out
 
     stub_server.enqueue(200, {"status": "ok"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "--out-file",
@@ -512,7 +518,7 @@ def test_main_jobs_lifecycle(
 ) -> None:
     """Job submission, listing, polling, and cancellation exercise all paths."""
     stub_server.enqueue(202, {"job_id": "j-1"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "job",
@@ -527,7 +533,7 @@ def test_main_jobs_lifecycle(
     assert f"Idempotency-Key: {default_key}" in capsys.readouterr().err
 
     stub_server.enqueue(202, {"job_id": "j-1b"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "job",
@@ -541,7 +547,7 @@ def test_main_jobs_lifecycle(
     assert stub_server.requests[-1].headers["idempotency-key"] != default_key
 
     stub_server.enqueue(202, {"job_id": "j-2"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "job",
@@ -556,12 +562,12 @@ def test_main_jobs_lifecycle(
     assert stub_server.requests[-1].headers["idempotency-key"] == "custom-key-1"
 
     stub_server.enqueue(200, {"jobs": []})
-    assert client.main(["--base-url", stub_server.base_url, "jobs"]) == 0
+    assert _run_client(["--base-url", stub_server.base_url, "jobs"]) == 0
     assert stub_server.requests[-1].path == "/v1/jobs"
 
     stub_server.enqueue(200, {"jobs": []})
     assert (
-        client.main([
+        _run_client([
             "--base-url",
             stub_server.base_url,
             "jobs",
@@ -575,11 +581,11 @@ def test_main_jobs_lifecycle(
     assert stub_server.requests[-1].path == "/v1/jobs?status=running&limit=10"
 
     stub_server.enqueue(200, {"job_id": "j-1", "status": "running"})
-    assert client.main(["--base-url", stub_server.base_url, "job-status", "j-1"]) == 0
+    assert _run_client(["--base-url", stub_server.base_url, "job-status", "j-1"]) == 0
     assert stub_server.requests[-1].path == "/v1/jobs/j-1"
 
     stub_server.enqueue(200, {"job_id": "j-1", "status": "cancelled"})
-    assert client.main(["--base-url", stub_server.base_url, "job-cancel", "j-1"]) == 0
+    assert _run_client(["--base-url", stub_server.base_url, "job-cancel", "j-1"]) == 0
     assert stub_server.requests[-1].path == "/v1/jobs/j-1/cancel"
     assert stub_server.requests[-1].method == "POST"
 
@@ -589,7 +595,7 @@ def test_main_jobs_lifecycle(
     monkeypatch.setattr(client, "_sleep", _noop)
     stub_server.enqueue(200, {"job_id": "j-1", "status": "queued"})
     stub_server.enqueue(200, {"job_id": "j-1", "status": "succeeded"})
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "job-wait",
@@ -602,15 +608,15 @@ def test_main_jobs_lifecycle(
     assert rc == 0
 
     stub_server.enqueue(200, {"job_id": "j-1", "status": "failed"})
-    rc = client.main(["--base-url", stub_server.base_url, "job-wait", "j-1"])
+    rc = _run_client(["--base-url", stub_server.base_url, "job-wait", "j-1"])
     assert rc == 1
 
     stub_server.enqueue(404, {"detail": "not found"})
-    rc = client.main(["--base-url", stub_server.base_url, "job-wait", "missing"])
+    rc = _run_client(["--base-url", stub_server.base_url, "job-wait", "missing"])
     assert rc == 1
 
     stub_server.enqueue(200, ["not-a-dict"])
-    rc = client.main([
+    rc = _run_client([
         "--base-url",
         stub_server.base_url,
         "job-wait",
@@ -749,3 +755,502 @@ def test_wait_for_job_times_out_at_exact_deadline(
     )
     assert terminal is None
     assert seen_timeouts == [2.0]
+
+
+def _plain_stderr(capsys: pytest.CaptureFixture[str]) -> str:
+    """Return captured stderr with ANSI escapes stripped and space collapsed."""
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().err)
+    return " ".join(plain.split())
+
+
+class _ExplodingStdin:
+    """Stdin stand-in that fails the test if anything reads from it."""
+
+    def read(self, *_args: object) -> str:
+        msg = "stdin must not be read when option validation fails"
+        raise AssertionError(msg)
+
+
+def test_main_option_validation_and_click_errors(
+    stub_server: _StubServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Usage errors exit 2 before any input read; invalid args exit 2 too."""
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("hello", encoding="utf-8")
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--prompt-file",
+        str(prompt_file),
+    ])
+    assert rc == 2
+    assert "--prompt and --prompt-file are mutually exclusive" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+    ])
+    assert rc == 2
+    assert "one of --prompt or --prompt-file is required" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--cwd",
+        "myproj",
+        "--repo",
+        "dceoy/agsrv",
+    ])
+    assert rc == 2
+    assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
+
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--cwd",
+        "myproj",
+        "--repo",
+        "dceoy/agsrv",
+    ])
+    assert rc == 2
+    assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--prompt-file",
+        "-",
+    ])
+    assert rc == 2
+    assert "--prompt and --prompt-file are mutually exclusive" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+    ])
+    assert rc == 2
+    assert "one of --prompt or --prompt-file is required" in _plain_stderr(capsys)
+
+    rc = _run_client(["query", "--agent", "invalid-agent", "--prompt", "hi"])
+    assert rc == 2
+    assert "invalid-agent" in _plain_stderr(capsys)
+
+
+def test_main_empty_cwd_repo_conflict_exits_2_without_request(
+    stub_server: _StubServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Empty --cwd/--repo values still conflict in job and query (exit 2)."""
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+    permutations = [("work", ""), ("", "dceoy/agsrv")]
+    for command in ("job", "query"):
+        for cwd_value, repo_value in permutations:
+            rc = _run_client([
+                "--base-url",
+                stub_server.base_url,
+                command,
+                "--agent",
+                "claude",
+                "--prompt-file",
+                "-",
+                "--cwd",
+                cwd_value,
+                "--repo",
+                repo_value,
+            ])
+            assert rc == 2
+            assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+
+def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
+    stub_server: _StubServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A flag where an option value belongs is a usage error (exit 2).
+
+    Typer would otherwise consume the flag as the value, read stdin via
+    ``--prompt-file -``, and submit work with a mangled option.
+    """
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--no-messages",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--idempotency-key",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    # A known ``--name=value`` option is still a flag in value position
+    # even when its attached value contains whitespace.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--cwd=my project",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    # The short help flag ``-h`` (the only short flag this CLI defines)
+    # in value position is likewise a missing value: exit 2 with stdin
+    # unread and no request, matching the previous argparse CLI.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "-h",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "-h",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    # Explicit ``--option=value`` literals stay valid values.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt=--help",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--help"
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt=-h",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "-h"
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--idempotency-key=--no-messages",
+        "--no-messages",
+    ])
+    assert rc == 0
+    last = stub_server.requests[-1]
+    assert last.headers["idempotency-key"] == "--no-messages"
+    assert json.loads(last.body)["include_messages"] is False
+
+    # ``--`` ends option scanning; the next token stays a positional.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job-status",
+        "--",
+        "--help",
+    ])
+    assert rc == 0
+    assert stub_server.requests[-1].path == "/v1/jobs/--help"
+
+
+def test_main_multi_word_dash_prefixed_value_is_accepted(
+    stub_server: _StubServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A multi-word value starting with ``--`` is a value, not a flag.
+
+    argparse accepts a ``-``-prefixed token containing whitespace as an
+    option value, so prompts such as ``--- Review the diff`` or a
+    front-matter document must still submit. A single-token flag-like
+    value keeps failing as a missing option value.
+    """
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--- Review the diff below",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--- Review the diff below"
+
+    front_matter = "---\ntitle: example\n---\nReview the diff below."
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        front_matter,
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == front_matter
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help me",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--help me"
+
+    # An unknown ``--name=value`` token with whitespace stays a value.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--custom=value with spaces",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--custom=value with spaces"
+
+    request_count = len(stub_server.requests)
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--unknown-flag",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+    assert len(stub_server.requests) == request_count
+
+
+def test_main_group_terminator_resumes_child_validation(
+    stub_server: _StubServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A group ``--`` resumes validation in the child command (exit 2).
+
+    Typer treats ``--`` at the root or client group as ending only that
+    group's options, so a flag in a value position in the child must
+    still fail before stdin is read or any request is sent. A leaf
+    ``--`` still ends option scanning for its positionals.
+    """
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--no-messages",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = cli.main([
+        "--",
+        "client",
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--no-messages",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+
+    rc = cli.main([
+        "--",
+        "client",
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = cli.main([
+        "--",
+        "client",
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    # Valid options after a group ``--`` still submit.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "hi"
+
+    # A leaf ``--`` after a group ``--`` keeps the positional literal.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "job-status",
+        "--",
+        "--help",
+    ])
+    assert rc == 0
+    assert stub_server.requests[-1].path == "/v1/jobs/--help"

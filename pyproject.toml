@@ -1,6 +1,6 @@
 [project]
 name = "agsrv"
-version = "0.7.4"
+version = "0.8.0"
 description = "Stateless HTTP API for remote multi-agent execution"
 authors = [{name = "dceoy", email = "dceoy@users.noreply.github.com"}]
 maintainers = [{name = "dceoy", email = "dceoy@users.noreply.github.com"}]
@@ -15,6 +15,7 @@ dependencies = [
   "muse-code-sdk >= 1.4.25",
   "openai-codex >= 0.170.0",
   "starlette >= 1.7.0",
+  "typer >= 0.29.3",
   "uvicorn[standard] >= 0.54.0",
 ]
 classifiers = [
@@ -30,7 +31,7 @@ classifiers = [
 ]
 
 [project.scripts]
-agsrv-client = "agsrv.client:main"
+agsrv = "agsrv.cli:main"
 
 [project.urls]
 Repository = "https://github.com/dceoy/agsrv.git"
