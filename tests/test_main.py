@@ -1434,6 +1434,43 @@ def test_skills_plugin_rejects_tampering(sbx: SandboxEnv, tamper: str) -> None:
     assert runner.stream_calls == 0
 
 
+@pytest.mark.parametrize("placement", ["workspace-store", "workspace-entry", "cache"])
+def test_skills_plugin_skips_writable_store(sbx: SandboxEnv, placement: str) -> None:
+    """Skills backed by a writable path are not loaded as a plugin."""
+    if placement == "workspace-entry":
+        skills = owner_skills(sbx)
+        linked = sbx.workspace / "linked-skill"
+        linked.mkdir()
+        (linked / "SKILL.md").write_text("---\nname: linked\n---\n")
+        (skills.resolve() / "linked").symlink_to(linked, target_is_directory=True)
+    else:
+        base = (
+            sbx.workspace / "skills-store"
+            if placement == "workspace-store"
+            else sandbox_cache_dir(sbx.home) / "store"
+        )
+        store = base / "pr-loop"
+        store.mkdir(parents=True)
+        (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+        skills = sbx.home / ".claude" / "skills"
+        skills.parent.mkdir(parents=True)
+        skills.symlink_to(base, target_is_directory=True)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> None:
+    """A writable root inside the skill store also skips loading."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    assert prepare_skills_plugin(sbx.home, writable_roots=(store / "pr-loop",)) is None
+
+
 def test_sandbox_explicit_opt_out(sbx: SandboxEnv) -> None:
     """Verify explicit sandbox=false does not configure sandbox options."""
     owner_skills(sbx)

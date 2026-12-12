@@ -256,7 +256,7 @@ def build_options(
         home = home or service_home()
         kwargs["cli_path"] = bundled_cli_path()
         prepare_sandbox_cache(home)
-        plugin = prepare_skills_plugin(home)
+        plugin = prepare_skills_plugin(home, writable_roots=(settings.workspace_root,))
         if plugin is not None:
             kwargs["plugins"] = [plugin]
         kwargs["sandbox"] = build_sandbox_settings(settings, home)

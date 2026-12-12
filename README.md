@@ -431,7 +431,8 @@ the precise health definitions.
   Sandboxed runs can invoke the owner's skills in `~/.claude/skills` (as
   `user:<name>`): they load through a skills-only local plugin at
   `~/.cache/agsrv-skills/user` (a single `skills` symlink, outside every
-  sandbox-writable path), not through user settings. Requests cannot add skills.
+  sandbox-writable path), not through user settings. Requests cannot add skills:
+  a skill store or skill resolving into the workspace or sandbox cache is skipped.
   The default system prompt is the Claude Code preset. What still persists after
   a run: files the agent creates or edits in the workspace, and ordinary CLI
   bookkeeping under `~/.claude`.

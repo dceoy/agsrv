@@ -20,7 +20,8 @@ is strict and isolated. Managed policy settings and `~/.claude.json` still load.
 Sandboxed runs can invoke the owner's skills in `~/.claude/skills` (as
 `user:<name>`) through a skills-only local plugin at
 `~/.cache/agsrv-skills/user`; no other user setting loads, and requests cannot
-add skills.
+add skills. A skill store or skill resolving into the workspace or the sandbox
+cache is skipped.
 What persists after a run is only what the agent itself writes — files in the
 workspace and ordinary CLI bookkeeping under `~/.claude`.
 

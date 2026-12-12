@@ -15,7 +15,7 @@ from agsrv import sandbox, tmpguard
 from agsrv.config import Settings
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from claude_agent_sdk import SdkPluginConfig
 
@@ -82,8 +82,10 @@ def ignore_real_owner_skills(monkeypatch: pytest.MonkeyPatch) -> None:
     real_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     prepare = sandbox.prepare_skills_plugin
 
-    def prepare_unless_real(home: Path) -> SdkPluginConfig | None:
-        return None if home == real_home else prepare(home)
+    def prepare_unless_real(
+        home: Path, writable_roots: Iterable[Path] = ()
+    ) -> SdkPluginConfig | None:
+        return None if home == real_home else prepare(home, writable_roots)
 
     monkeypatch.setattr("agsrv.claude.prepare_skills_plugin", prepare_unless_real)
 

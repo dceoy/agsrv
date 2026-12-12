@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 import claude_agent_sdk
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from claude_agent_sdk import SdkPluginConfig
 
     from agsrv.config import Settings
@@ -158,7 +160,42 @@ def _private_dir(path: Path) -> None:
     _tighten(path)
 
 
-def prepare_skills_plugin(home: Path) -> SdkPluginConfig | None:
+def _overlaps(path: Path, root: Path) -> bool:
+    """Return whether either path contains the other."""
+    return path.is_relative_to(root) or root.is_relative_to(path)
+
+
+def _skills_overlap_writable(
+    skills: Path, home: Path, writable_roots: Iterable[Path]
+) -> bool:
+    """Return whether the resolved skill store or a skill in it is writable."""
+    store = skills.resolve()
+    candidates = [store, *(entry.resolve() for entry in store.iterdir())]
+    writable = [
+        sandbox_cache_dir(home).resolve(),
+        *(root.resolve() for root in writable_roots),
+    ]
+    return any(
+        _overlaps(candidate, root) for candidate in candidates for root in writable
+    )
+
+
+def _skills_link_ok(root: Path, link: Path, skills: Path) -> bool:
+    """Create the plugin ``skills`` symlink and verify the root has nothing else.
+
+    Returns:
+        Whether the root holds exactly the expected symlink.
+    """
+    _private_dir(root.parent)
+    _private_dir(root)
+    with suppress(FileExistsError):
+        link.symlink_to(skills)
+    return list(root.iterdir()) == [link] and link.readlink() == skills
+
+
+def prepare_skills_plugin(
+    home: Path, writable_roots: Iterable[Path] = ()
+) -> SdkPluginConfig | None:
     """Expose the owner's ``~/.claude/skills`` as a skills-only local plugin.
 
     The CLI reads ``~/.claude/skills`` only through the ``user`` setting
@@ -170,9 +207,15 @@ def prepare_skills_plugin(home: Path) -> SdkPluginConfig | None:
 
     Args:
         home: Absolute home directory of the server user.
+        writable_roots: Additional sandbox-writable roots (the workspace
+            root); the sandbox cache always counts as writable. If the
+            resolved skill store, or any skill in it, overlaps a writable
+            root, a run could rewrite skills that later runs load, so the
+            plugin is skipped.
 
     Returns:
-        Plugin config, or ``None`` if the owner has no skills directory.
+        Plugin config, or ``None`` if the owner has no skills directory or
+        loading it would expose writable skills.
 
     Raises:
         SandboxSetupError: If the plugin root is unsafe or has other content.
@@ -183,11 +226,9 @@ def prepare_skills_plugin(home: Path) -> SdkPluginConfig | None:
     root = home / ".cache" / "agsrv-skills" / "user"
     link = root / "skills"
     try:
-        _private_dir(root.parent)
-        _private_dir(root)
-        with suppress(FileExistsError):
-            link.symlink_to(skills)
-        expected = list(root.iterdir()) == [link] and link.readlink() == skills
+        if _skills_overlap_writable(skills, home, writable_roots):
+            return None
+        expected = _skills_link_ok(root, link, skills)
     except OSError as exc:
         msg = "skills plugin unavailable: plugin directory setup failed"
         raise SandboxSetupError(msg) from exc
