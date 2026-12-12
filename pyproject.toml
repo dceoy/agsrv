@@ -32,6 +32,7 @@ classifiers = [
 
 [project.scripts]
 agsrv-client = "agsrv.client:main"
+agsrv-server = "agsrv.server:main"
 
 [project.urls]
 Repository = "https://github.com/dceoy/agsrv.git"

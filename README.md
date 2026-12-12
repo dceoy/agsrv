@@ -44,7 +44,7 @@ sudo install -d -m 755 -o "$USER" /srv/workspaces
 sudo install -d -m 700 -o "$USER" /var/lib/agsrv/stage
 export AGSRV_TMP_STAGING_DIRS=/srv/workspaces=/var/lib/agsrv/stage
 export ANTHROPIC_API_KEY=...   # or log in with `claude` as the server user
-uv run uvicorn agsrv.main:app --host 127.0.0.1 --port 8000
+uv run agsrv-server
 ```
 
 Client (another machine, via TLS or a private network):
@@ -481,7 +481,7 @@ Requirements: Python 3.11–3.14 and [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/dceoy/agsrv.git
 cd agsrv
 uv sync
-uv run uvicorn agsrv.main:app --host 127.0.0.1 --port 8000
+uv run agsrv-server
 ```
 
 Since 0.4.0 the last command needs `AGSRV_TMP_STAGING_DIRS` set first — see
