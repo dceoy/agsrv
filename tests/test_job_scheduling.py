@@ -36,10 +36,10 @@ def _envelope(agent: str) -> dict[str, Any]:
     }
 
 
-async def _settle(app: FastAPI, job_id: str) -> dict[str, Any]:
+async def _settle(app: FastAPI, job_id: str, wait: float = 2) -> dict[str, Any]:
     task = app.state.jobs.tasks.get(job_id)
     if task is not None:
-        await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(task, wait)
     return app.state.jobs.get(job_id, AUTH["Authorization"])
 
 
@@ -183,14 +183,22 @@ async def test_busy_backend_does_not_starve_other_backends(
         ]
         for index in range(4)
     ]
+    for _ in range(200):
+        if jobs.get(codex_ids[0], auth)["status"] == "running":
+            break
+        await asyncio.sleep(0.01)
     await asyncio.sleep(0.05)
     statuses = [jobs.get(job_id, auth)["status"] for job_id in codex_ids]
     assert statuses == ["running", "queued", "queued", "queued"]
+    # The Codex work stays blocked while the Muse job must finish on its own.
     muse_id = jobs.submit(
-        MuseQueryRequest(agent="muse", prompt="m", timeout_seconds=0.25), auth, None
+        MuseQueryRequest(agent="muse", prompt="m", sandbox=False, timeout_seconds=5),
+        auth,
+        None,
     )["job_id"]
-    muse_job = await _settle(app, muse_id)
-    assert muse_job["status"] == "succeeded"
+    muse_job = await _settle(app, muse_id, wait=10)
+    assert muse_job["status"] == "succeeded", muse_job["error"]
+    assert not release.is_set()
     assert muse_calls == 1
     release.set()
     for job_id in codex_ids:
