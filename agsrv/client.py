@@ -114,6 +114,8 @@ _VALUE_OPTIONS = frozenset({
     "--workspace-root",
 })
 
+_KNOWN_SHORT_FLAGS = frozenset({"-h"})
+
 _KNOWN_OPTIONS = _VALUE_OPTIONS | {
     "--fast-mode",
     "--help",
@@ -162,7 +164,16 @@ def _is_option_like(token: str) -> bool:
     A token whose name before the first ``=`` is a known option (for
     example ``--cwd=my project``) is option-like even when the attached
     value contains whitespace, so a missing value cannot swallow it.
+
+    The exact token ``-h`` is also option-like: it is the only short
+    flag this CLI has ever defined (the automatic help flag), so a
+    wrapper appending ``-h`` after an unset option must not turn a
+    help request into a submitted job. Unknown single-dash tokens are
+    not flags of this CLI and stay plain values, as does the bare
+    ``-`` that ``--prompt-file`` uses for stdin.
     """
+    if token in _KNOWN_SHORT_FLAGS:
+        return True
     if not token.startswith("--"):
         return False
     name, separator, _value = token.partition("=")
@@ -178,7 +189,8 @@ def find_missing_option_value(args: Sequence[str]) -> str | None:
     recognized flag (for example ``--idempotency-key --no-messages``),
     which can silently submit work with a mangled value. An explicit
     ``--option=value`` token is never matched here, so literal values
-    such as ``--prompt=--help`` stay valid, as does ``--prompt-file -``
+    such as ``--prompt=--help`` and ``--prompt=-h`` stay valid, as does
+    ``--prompt-file -``
     and any multi-word value starting with ``--`` (see
     :func:`_is_option_like`), except a known ``--name=value`` option
     whose attached value contains whitespace.

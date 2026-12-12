@@ -964,6 +964,37 @@ def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
     assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
     assert stub_server.requests == []
 
+    # The short help flag ``-h`` (the only short flag this CLI defines)
+    # in value position is likewise a missing value: exit 2 with stdin
+    # unread and no request, matching the previous argparse CLI.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "-h",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "-h",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
     # Explicit ``--option=value`` literals stay valid values.
     rc = _run_client([
         "--base-url",
@@ -976,6 +1007,18 @@ def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
     assert rc == 0
     body = json.loads(stub_server.requests[-1].body)
     assert body["prompt"] == "--help"
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt=-h",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "-h"
 
     rc = _run_client([
         "--base-url",
