@@ -1,4 +1,4 @@
-"""Tests for the stdlib-only agsrv.client CLI."""
+"""Tests for the Typer agsrv.client CLI."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ def test_main_simple_endpoints_and_env_file(
     assert client.main(["--env-file", str(env_file), "health"]) == 1
     capsys.readouterr()
 
-    stub_server.enqueue(200, {"version": "0.7.4"})
+    stub_server.enqueue(200, {"version": "0.8.0"})
     assert client.main(["--env-file", str(env_file), "info"]) == 0
     assert stub_server.requests[-1].path == "/v1/info"
     assert stub_server.requests[-1].headers["authorization"] == "Bearer from-file"
@@ -749,3 +749,59 @@ def test_wait_for_job_times_out_at_exact_deadline(
     )
     assert terminal is None
     assert seen_timeouts == [2.0]
+
+
+def test_main_option_validation_and_click_errors(
+    stub_server: _StubServer,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mutually exclusive flags, missing prompt, and invalid args return non-zero."""
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("hello", encoding="utf-8")
+
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--prompt-file",
+        str(prompt_file),
+    ])
+    assert rc == 1
+    assert (
+        "--prompt and --prompt-file are mutually exclusive" in capsys.readouterr().err
+    )
+
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+    ])
+    assert rc == 1
+    assert "one of --prompt or --prompt-file is required" in capsys.readouterr().err
+
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+        "--cwd",
+        "myproj",
+        "--repo",
+        "dceoy/agsrv",
+    ])
+    assert rc == 1
+    assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+
+    rc = client.main(["query", "--agent", "invalid-agent", "--prompt", "hi"])
+    assert rc == 2
+    assert "invalid-agent" in capsys.readouterr().err

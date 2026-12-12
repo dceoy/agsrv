@@ -165,7 +165,7 @@ curl -sS http://localhost:8000/v1/query \
 A `200` response with `"result": "pong"` confirms authentication, Claude
 credentials, and the SDK/CLI path all work.
 
-You can also use the bundled stdlib-only CLI (`agsrv-client`):
+You can also use the bundled Typer CLI (`agsrv-client`):
 
 ```sh
 export AGSRV_BASE_URL=http://127.0.0.1:8000

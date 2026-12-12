@@ -1,8 +1,7 @@
-"""Stdlib-only HTTP client CLI for agsrv."""
+"""Typer HTTP client CLI for agsrv."""
 
 from __future__ import annotations
 
-import argparse
 import http.client
 import json
 import os
@@ -11,9 +10,12 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Annotated, cast
 from urllib.parse import quote, urlencode, urlsplit
+
+import typer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -27,19 +29,62 @@ DEFAULT_WAIT_TIMEOUT = 1800.0
 HTTP_ERROR_MIN = 400
 _QUOTED_MIN_LEN = 2
 _REPO_PARTS = 2
-AGENTS = ("claude", "codex", "muse", "agy")
-JOB_STATUSES = (
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "cancelled",
-    "interrupted",
-)
-TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
+
+
+class Agent(StrEnum):
+    """Supported agsrv agent backends."""
+
+    CLAUDE = "claude"
+    CODEX = "codex"
+    MUSE = "muse"
+    AGY = "agy"
+
+
+class JobStatus(StrEnum):
+    """Supported agsrv durable job statuses."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+
+
+class CodexSandbox(StrEnum):
+    """Supported Codex sandbox modes."""
+
+    READ_ONLY = "read-only"
+    WORKSPACE_WRITE = "workspace-write"
+
+
+class ServiceTier(StrEnum):
+    """Supported Codex service tiers."""
+
+    FAST = "fast"
+    PRIORITY = "priority"
+    FLEX = "flex"
+    ULTRAFAST = "ultrafast"
+    DEFAULT = "default"
+
+
+AGENTS = tuple(agent.value for agent in Agent)
+JOB_STATUSES = tuple(status.value for status in JobStatus)
+TERMINAL_STATUSES = frozenset({
+    JobStatus.SUCCEEDED.value,
+    JobStatus.FAILED.value,
+    JobStatus.CANCELLED.value,
+    JobStatus.INTERRUPTED.value,
+})
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _sleep = time.sleep
 _monotonic = time.monotonic
+
+app = typer.Typer(
+    name="agsrv-client",
+    help="HTTP client CLI for agsrv.",
+    no_args_is_help=True,
+)
 
 
 class ClientError(Exception):
@@ -67,6 +112,46 @@ class HttpResponse:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             msg = f"invalid JSON response: {exc}"
             raise ClientError(msg) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class _GlobalOptions:
+    base_url: str | None = None
+    api_key: str | None = None
+    env_file: Path | None = None
+    timeout: float | None = None
+    out_file: Path | None = None
+    max_stdout_chars: int = DEFAULT_STDOUT_CHARS
+
+
+@dataclass(frozen=True, slots=True)
+class _Context:
+    base_url: str
+    api_key: str | None
+    workspace_root: str | None
+    timeout: float
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnOptions:
+    agent: Agent
+    prompt: str | None
+    prompt_file: str | None
+    cwd: str | None
+    repo: str | None
+    workspace_root: str | None
+    model: str | None
+    effort: str | None
+    max_turns: int | None
+    permission_mode: str | None
+    allowed_tool: list[str] | None
+    fast_mode: bool
+    no_sandbox: bool
+    codex_sandbox: CodexSandbox | None
+    network_access: bool
+    service_tier: ServiceTier | None
+    timeout_seconds: float | None
+    no_messages: bool
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -214,71 +299,85 @@ def request_json(
         conn.close()
 
 
-def _read_prompt(args: argparse.Namespace) -> str:
-    if args.prompt is not None:
-        prompt = str(args.prompt)
-    elif args.prompt_file == "-":
-        prompt = sys.stdin.read()
+def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
+    if prompt is not None and prompt_file is not None:
+        msg = "--prompt and --prompt-file are mutually exclusive"
+        raise ClientError(msg)
+    if prompt is not None:
+        text = prompt
+    elif prompt_file is None:
+        msg = "one of --prompt or --prompt-file is required"
+        raise ClientError(msg)
+    elif prompt_file == "-":
+        text = sys.stdin.read()
     else:
         try:
-            prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+            text = Path(prompt_file).read_text(encoding="utf-8")
         except OSError as exc:
-            msg = f"cannot read prompt file {args.prompt_file}: {exc}"
+            msg = f"cannot read prompt file {prompt_file}: {exc}"
             raise ClientError(msg) from exc
-    if not prompt:
+    if not text:
         msg = "prompt must not be empty"
         raise ClientError(msg)
-    return prompt
+    return text
+
+
+def _resolve_cwd(opts: _TurnOptions, workspace_root: str | None) -> str | None:
+    if opts.repo and opts.cwd:
+        msg = "--cwd and --repo are mutually exclusive"
+        raise ClientError(msg)
+    if opts.repo:
+        return resolve_repo_cwd(opts.repo, workspace_root)
+    return opts.cwd
 
 
 def _build_turn_body(
-    args: argparse.Namespace, workspace_root: str | None
+    opts: _TurnOptions, workspace_root: str | None
 ) -> dict[str, object]:
-    agent: str = args.agent
+    agent = opts.agent.value
     body: dict[str, object] = {
         "agent": agent,
-        "prompt": _read_prompt(args),
+        "prompt": _read_prompt(opts.prompt, opts.prompt_file),
     }
-    if args.model:
-        body["model"] = args.model
-    if args.repo:
-        body["cwd"] = resolve_repo_cwd(args.repo, workspace_root)
-    elif args.cwd:
-        body["cwd"] = args.cwd
-    if args.timeout_seconds is not None:
-        body["timeout_seconds"] = args.timeout_seconds
-    if args.no_messages:
+    if opts.model:
+        body["model"] = opts.model
+    cwd = _resolve_cwd(opts, workspace_root)
+    if cwd:
+        body["cwd"] = cwd
+    if opts.timeout_seconds is not None:
+        body["timeout_seconds"] = opts.timeout_seconds
+    if opts.no_messages:
         body["include_messages"] = False
-    if args.effort and agent in {"claude", "codex", "muse"}:
-        body["effort"] = args.effort
-    if args.no_sandbox and agent in {"claude", "muse", "agy"}:
+    if opts.effort and opts.agent in {Agent.CLAUDE, Agent.CODEX, Agent.MUSE}:
+        body["effort"] = opts.effort
+    if opts.no_sandbox and opts.agent in {Agent.CLAUDE, Agent.MUSE, Agent.AGY}:
         body["sandbox"] = False
-    if agent == "claude":
-        _apply_claude_args(body, args)
-    elif agent == "codex":
-        _apply_codex_args(body, args)
+    if opts.agent is Agent.CLAUDE:
+        _apply_claude_args(body, opts)
+    elif opts.agent is Agent.CODEX:
+        _apply_codex_args(body, opts)
     return body
 
 
-def _apply_claude_args(body: dict[str, object], args: argparse.Namespace) -> None:
-    if args.max_turns is not None:
-        body["max_turns"] = args.max_turns
-    if args.permission_mode:
-        body["permission_mode"] = args.permission_mode
-    if args.allowed_tool:
-        body["allowed_tools"] = list(args.allowed_tool)
-    if args.fast_mode:
+def _apply_claude_args(body: dict[str, object], opts: _TurnOptions) -> None:
+    if opts.max_turns is not None:
+        body["max_turns"] = opts.max_turns
+    if opts.permission_mode:
+        body["permission_mode"] = opts.permission_mode
+    if opts.allowed_tool:
+        body["allowed_tools"] = list(opts.allowed_tool)
+    if opts.fast_mode:
         body["fast_mode"] = True
 
 
-def _apply_codex_args(body: dict[str, object], args: argparse.Namespace) -> None:
+def _apply_codex_args(body: dict[str, object], opts: _TurnOptions) -> None:
     options: dict[str, object] = {}
-    if args.codex_sandbox:
-        options["sandbox"] = args.codex_sandbox
-    if args.network_access:
+    if opts.codex_sandbox:
+        options["sandbox"] = opts.codex_sandbox.value
+    if opts.network_access:
         options["network_access"] = True
-    if args.service_tier:
-        options["service_tier"] = args.service_tier
+    if opts.service_tier:
+        options["service_tier"] = opts.service_tier.value
     if options:
         body["options"] = options
 
@@ -361,331 +460,548 @@ def wait_for_job(
         _sleep(min(poll_interval, remaining))
 
 
-def _add_turn_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--agent", required=True, choices=AGENTS, help="Target agent backend."
+def _resolve_context(
+    opts: _GlobalOptions,
+    *,
+    command: str,
+    workspace_root: str | None = None,
+) -> _Context:
+    env_file = opts.env_file or (
+        Path(env_path) if (env_path := os.environ.get("AGSRV_ENV_FILE")) else None
     )
-    prompt_group = parser.add_mutually_exclusive_group(required=True)
-    prompt_group.add_argument("--prompt", help="Prompt text.")
-    prompt_group.add_argument(
-        "--prompt-file", help="Path to a UTF-8 prompt file, or '-' for stdin."
-    )
-    cwd_group = parser.add_mutually_exclusive_group()
-    cwd_group.add_argument(
-        "--cwd", help="Working directory (relative to server workspace root)."
-    )
-    cwd_group.add_argument(
-        "--repo",
-        help="Repository slug (owner/name), mapped to repos/<owner>__<name>.",
-    )
-    parser.add_argument(
-        "--workspace-root",
-        help="Optional workspace root prefix used with --repo "
-        "(defaults to AGSRV_WORKSPACE_ROOT when set).",
-    )
-    parser.add_argument("--model", help="Override agent model.")
-    parser.add_argument("--effort", help="Reasoning effort level (claude/codex/muse).")
-    parser.add_argument(
-        "--max-turns", type=int, help="Maximum turns for Claude requests."
-    )
-    parser.add_argument(
-        "--permission-mode", help="Permission mode for Claude requests."
-    )
-    parser.add_argument(
-        "--allowed-tool",
-        action="append",
-        help="Auto-approved tool name for Claude (repeatable).",
-    )
-    parser.add_argument(
-        "--fast-mode", action="store_true", help="Enable Claude fast mode."
-    )
-    parser.add_argument(
-        "--no-sandbox",
-        action="store_true",
-        help="Request sandbox=false (claude/muse/agy; requires server opt-in).",
-    )
-    parser.add_argument(
-        "--codex-sandbox",
-        choices=("read-only", "workspace-write"),
-        help="Codex sandbox mode.",
-    )
-    parser.add_argument(
-        "--network-access",
-        action="store_true",
-        help="Enable Codex sandbox network access.",
-    )
-    parser.add_argument(
-        "--service-tier",
-        choices=("fast", "priority", "flex", "ultrafast", "default"),
-        help="Codex service tier.",
-    )
-    parser.add_argument(
-        "--timeout-seconds",
-        type=float,
-        help="Per-turn timeout_seconds passed in the request body.",
-    )
-    parser.add_argument(
-        "--no-messages",
-        action="store_true",
-        help="Set include_messages=false to omit transcript messages.",
-    )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Create the argument parser for ``agsrv-client``.
-
-    Returns:
-        Configured :class:`argparse.ArgumentParser`.
-    """
-    parser = argparse.ArgumentParser(
-        prog="agsrv-client",
-        description="Stdlib-only HTTP client for agsrv.",
-    )
-    parser.add_argument(
-        "--base-url",
-        help=f"agsrv base URL (default: AGSRV_BASE_URL or {DEFAULT_BASE_URL}).",
-    )
-    parser.add_argument(
-        "--api-key",
-        help="Bearer token (default: AGSRV_API_KEY).",
-    )
-    parser.add_argument(
-        "--env-file",
-        help="Optional KEY=VALUE file for AGSRV_BASE_URL / AGSRV_API_KEY "
-        "(default: AGSRV_ENV_FILE).",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        help="HTTP socket timeout in seconds.",
-    )
-    parser.add_argument(
-        "--out-file",
-        help="Write the full formatted response to this path.",
-    )
-    parser.add_argument(
-        "--max-stdout-chars",
-        type=int,
-        default=DEFAULT_STDOUT_CHARS,
-        help="Truncate stdout response preview to N characters (0 for unlimited).",
-    )
-
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("health", help="Check GET /health.")
-    sub.add_parser("info", help="Fetch GET /v1/info.")
-    sub.add_parser("agents", help="Fetch GET /v1/agents.")
-
-    rl = sub.add_parser("rate-limits", help="Fetch GET /v1/agents/<agent>/rate-limits.")
-    rl.add_argument("agent", choices=AGENTS, help="Agent name.")
-
-    query = sub.add_parser("query", help="Run a synchronous POST /v1/query turn.")
-    _add_turn_arguments(query)
-
-    job = sub.add_parser("job", help="Submit an asynchronous POST /v1/jobs job.")
-    _add_turn_arguments(job)
-    job.add_argument(
-        "--idempotency-key",
-        help="Explicit Idempotency-Key header (defaults to a fresh random key "
-        "per invocation, echoed to stderr).",
-    )
-
-    jobs = sub.add_parser("jobs", help="List jobs via GET /v1/jobs.")
-    jobs.add_argument("--status", choices=JOB_STATUSES, help="Filter by job status.")
-    jobs.add_argument("--limit", type=int, help="Maximum number of jobs to return.")
-
-    status_cmd = sub.add_parser("job-status", help="Fetch GET /v1/jobs/<job_id>.")
-    status_cmd.add_argument("job_id", help="Job identifier.")
-
-    wait_cmd = sub.add_parser("job-wait", help="Poll GET /v1/jobs/<job_id> until done.")
-    wait_cmd.add_argument("job_id", help="Job identifier.")
-    wait_cmd.add_argument(
-        "--poll-interval",
-        type=float,
-        default=DEFAULT_POLL_INTERVAL,
-        help="Seconds between status polls.",
-    )
-    wait_cmd.add_argument(
-        "--wait-timeout",
-        type=float,
-        default=DEFAULT_WAIT_TIMEOUT,
-        help="Maximum total seconds to wait.",
-    )
-
-    cancel = sub.add_parser(
-        "job-cancel", help="Cancel a job via POST /v1/jobs/<job_id>/cancel."
-    )
-    cancel.add_argument("job_id", help="Job identifier.")
-    return parser
-
-
-@dataclass(frozen=True, slots=True)
-class _Context:
-    base_url: str
-    api_key: str | None
-    workspace_root: str | None
-    timeout: float
-
-
-def _resolve_context(args: argparse.Namespace) -> _Context:
-    env_file = args.env_file or os.environ.get("AGSRV_ENV_FILE")
-    file_vars = load_env_file(Path(env_file)) if env_file else {}
+    file_vars = load_env_file(env_file) if env_file else {}
     base_url = (
-        args.base_url
+        opts.base_url
         or os.environ.get("AGSRV_BASE_URL")
         or file_vars.get("AGSRV_BASE_URL")
         or DEFAULT_BASE_URL
     )
     api_key = (
-        args.api_key
+        opts.api_key
         or os.environ.get("AGSRV_API_KEY")
         or file_vars.get("AGSRV_API_KEY")
     )
-    workspace_root = (
-        getattr(args, "workspace_root", None)
+    resolved_workspace_root = (
+        workspace_root
         or os.environ.get("AGSRV_WORKSPACE_ROOT")
         or file_vars.get("AGSRV_WORKSPACE_ROOT")
     )
-    default_timeout = (
-        DEFAULT_QUERY_TIMEOUT if args.command == "query" else DEFAULT_TIMEOUT
-    )
-    timeout = args.timeout if args.timeout is not None else default_timeout
+    default_timeout = DEFAULT_QUERY_TIMEOUT if command == "query" else DEFAULT_TIMEOUT
+    timeout = opts.timeout if opts.timeout is not None else default_timeout
     return _Context(
         base_url=base_url,
         api_key=api_key,
-        workspace_root=workspace_root,
+        workspace_root=resolved_workspace_root,
         timeout=timeout,
     )
 
 
-def _cmd_health(_args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    resp = request_json(ctx.base_url, "GET", "/health", timeout=ctx.timeout)
-    return resp, resp.status < HTTP_ERROR_MIN
+def _execute(
+    ctx: typer.Context,
+    command: str,
+    action: Callable[[_Context], tuple[HttpResponse, bool]],
+    *,
+    workspace_root: str | None = None,
+) -> None:
+    opts = cast("_GlobalOptions", ctx.obj)
+    try:
+        resolved = _resolve_context(
+            opts, command=command, workspace_root=workspace_root
+        )
+        resp, ok = action(resolved)
+        output = _format_response(
+            resp, out_file=opts.out_file, max_stdout_chars=opts.max_stdout_chars
+        )
+    except ClientError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(output)
+    if not ok:
+        raise typer.Exit(code=1)
 
 
-def _cmd_info(_args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    resp = request_json(
-        ctx.base_url, "GET", "/v1/info", api_key=ctx.api_key, timeout=ctx.timeout
+@app.callback()
+def _callback(
+    ctx: typer.Context,
+    base_url: Annotated[
+        str | None,
+        typer.Option(
+            "--base-url",
+            help=f"agsrv base URL (default: AGSRV_BASE_URL or {DEFAULT_BASE_URL}).",
+        ),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option("--api-key", help="Bearer token (default: AGSRV_API_KEY)."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--env-file",
+            help="Optional KEY=VALUE file for AGSRV_BASE_URL / AGSRV_API_KEY "
+            "(default: AGSRV_ENV_FILE).",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float | None,
+        typer.Option("--timeout", help="HTTP socket timeout in seconds."),
+    ] = None,
+    out_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--out-file", help="Write the full formatted response to this path."
+        ),
+    ] = None,
+    max_stdout_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-stdout-chars",
+            help="Truncate stdout response preview to N characters (0 for unlimited).",
+        ),
+    ] = DEFAULT_STDOUT_CHARS,
+) -> None:
+    """Configure shared agsrv-client options."""
+    ctx.obj = _GlobalOptions(
+        base_url=base_url,
+        api_key=api_key,
+        env_file=env_file,
+        timeout=timeout,
+        out_file=out_file,
+        max_stdout_chars=max_stdout_chars,
     )
-    return resp, resp.status < HTTP_ERROR_MIN
 
 
-def _cmd_agents(_args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    resp = request_json(
-        ctx.base_url, "GET", "/v1/agents", api_key=ctx.api_key, timeout=ctx.timeout
+@app.command("health")
+def cmd_health(ctx: typer.Context) -> None:
+    """Check GET /health."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp = request_json(
+            resolved.base_url, "GET", "/health", timeout=resolved.timeout
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "health", _run)
+
+
+@app.command("info")
+def cmd_info(ctx: typer.Context) -> None:
+    """Fetch GET /v1/info."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp = request_json(
+            resolved.base_url,
+            "GET",
+            "/v1/info",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "info", _run)
+
+
+@app.command("agents")
+def cmd_agents(ctx: typer.Context) -> None:
+    """Fetch GET /v1/agents."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp = request_json(
+            resolved.base_url,
+            "GET",
+            "/v1/agents",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "agents", _run)
+
+
+@app.command("rate-limits")
+def cmd_rate_limits(
+    ctx: typer.Context,
+    agent: Annotated[Agent, typer.Argument(help="Agent name.")],
+) -> None:
+    """Fetch GET /v1/agents/<agent>/rate-limits."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp = request_json(
+            resolved.base_url,
+            "GET",
+            f"/v1/agents/{agent.value}/rate-limits",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "rate-limits", _run)
+
+
+@app.command("query")
+def cmd_query(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    ctx: typer.Context,
+    agent: Annotated[Agent, typer.Option("--agent", help="Target agent backend.")],
+    prompt: Annotated[str | None, typer.Option("--prompt", help="Prompt text.")] = None,
+    prompt_file: Annotated[
+        str | None,
+        typer.Option(
+            "--prompt-file", help="Path to a UTF-8 prompt file, or '-' for stdin."
+        ),
+    ] = None,
+    cwd: Annotated[
+        str | None,
+        typer.Option(
+            "--cwd", help="Working directory (relative to server workspace root)."
+        ),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option(
+            "--repo",
+            help="Repository slug (owner/name), mapped to repos/<owner>__<name>.",
+        ),
+    ] = None,
+    workspace_root: Annotated[
+        str | None,
+        typer.Option(
+            "--workspace-root",
+            help="Optional workspace root prefix used with --repo "
+            "(defaults to AGSRV_WORKSPACE_ROOT when set).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override agent model.")
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", help="Reasoning effort level (claude/codex/muse)."),
+    ] = None,
+    max_turns: Annotated[
+        int | None,
+        typer.Option("--max-turns", help="Maximum turns for Claude requests."),
+    ] = None,
+    permission_mode: Annotated[
+        str | None,
+        typer.Option("--permission-mode", help="Permission mode for Claude requests."),
+    ] = None,
+    allowed_tool: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-tool", help="Auto-approved tool name for Claude (repeatable)."
+        ),
+    ] = None,
+    fast_mode: Annotated[
+        bool, typer.Option("--fast-mode", help="Enable Claude fast mode.")
+    ] = False,
+    no_sandbox: Annotated[
+        bool,
+        typer.Option(
+            "--no-sandbox",
+            help="Request sandbox=false (claude/muse/agy; requires server opt-in).",
+        ),
+    ] = False,
+    codex_sandbox: Annotated[
+        CodexSandbox | None,
+        typer.Option("--codex-sandbox", help="Codex sandbox mode."),
+    ] = None,
+    network_access: Annotated[
+        bool,
+        typer.Option("--network-access", help="Enable Codex sandbox network access."),
+    ] = False,
+    service_tier: Annotated[
+        ServiceTier | None,
+        typer.Option("--service-tier", help="Codex service tier."),
+    ] = None,
+    timeout_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--timeout-seconds",
+            help="Per-turn timeout_seconds passed in the request body.",
+        ),
+    ] = None,
+    no_messages: Annotated[
+        bool,
+        typer.Option(
+            "--no-messages",
+            help="Set include_messages=false to omit transcript messages.",
+        ),
+    ] = False,
+) -> None:
+    """Run a synchronous POST /v1/query turn."""
+    turn_opts = _TurnOptions(
+        agent=agent,
+        prompt=prompt,
+        prompt_file=prompt_file,
+        cwd=cwd,
+        repo=repo,
+        workspace_root=workspace_root,
+        model=model,
+        effort=effort,
+        max_turns=max_turns,
+        permission_mode=permission_mode,
+        allowed_tool=allowed_tool,
+        fast_mode=fast_mode,
+        no_sandbox=no_sandbox,
+        codex_sandbox=codex_sandbox,
+        network_access=network_access,
+        service_tier=service_tier,
+        timeout_seconds=timeout_seconds,
+        no_messages=no_messages,
     )
-    return resp, resp.status < HTTP_ERROR_MIN
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        body = _build_turn_body(turn_opts, resolved.workspace_root)
+        resp = request_json(
+            resolved.base_url,
+            "POST",
+            "/v1/query",
+            api_key=resolved.api_key,
+            body=body,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "query", _run, workspace_root=workspace_root)
 
 
-def _cmd_rate_limits(
-    args: argparse.Namespace, ctx: _Context
-) -> tuple[HttpResponse, bool]:
-    resp = request_json(
-        ctx.base_url,
-        "GET",
-        f"/v1/agents/{args.agent}/rate-limits",
-        api_key=ctx.api_key,
-        timeout=ctx.timeout,
+@app.command("job")
+def cmd_job(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    ctx: typer.Context,
+    agent: Annotated[Agent, typer.Option("--agent", help="Target agent backend.")],
+    prompt: Annotated[str | None, typer.Option("--prompt", help="Prompt text.")] = None,
+    prompt_file: Annotated[
+        str | None,
+        typer.Option(
+            "--prompt-file", help="Path to a UTF-8 prompt file, or '-' for stdin."
+        ),
+    ] = None,
+    cwd: Annotated[
+        str | None,
+        typer.Option(
+            "--cwd", help="Working directory (relative to server workspace root)."
+        ),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option(
+            "--repo",
+            help="Repository slug (owner/name), mapped to repos/<owner>__<name>.",
+        ),
+    ] = None,
+    workspace_root: Annotated[
+        str | None,
+        typer.Option(
+            "--workspace-root",
+            help="Optional workspace root prefix used with --repo "
+            "(defaults to AGSRV_WORKSPACE_ROOT when set).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override agent model.")
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", help="Reasoning effort level (claude/codex/muse)."),
+    ] = None,
+    max_turns: Annotated[
+        int | None,
+        typer.Option("--max-turns", help="Maximum turns for Claude requests."),
+    ] = None,
+    permission_mode: Annotated[
+        str | None,
+        typer.Option("--permission-mode", help="Permission mode for Claude requests."),
+    ] = None,
+    allowed_tool: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-tool", help="Auto-approved tool name for Claude (repeatable)."
+        ),
+    ] = None,
+    fast_mode: Annotated[
+        bool, typer.Option("--fast-mode", help="Enable Claude fast mode.")
+    ] = False,
+    no_sandbox: Annotated[
+        bool,
+        typer.Option(
+            "--no-sandbox",
+            help="Request sandbox=false (claude/muse/agy; requires server opt-in).",
+        ),
+    ] = False,
+    codex_sandbox: Annotated[
+        CodexSandbox | None,
+        typer.Option("--codex-sandbox", help="Codex sandbox mode."),
+    ] = None,
+    network_access: Annotated[
+        bool,
+        typer.Option("--network-access", help="Enable Codex sandbox network access."),
+    ] = False,
+    service_tier: Annotated[
+        ServiceTier | None,
+        typer.Option("--service-tier", help="Codex service tier."),
+    ] = None,
+    timeout_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--timeout-seconds",
+            help="Per-turn timeout_seconds passed in the request body.",
+        ),
+    ] = None,
+    no_messages: Annotated[
+        bool,
+        typer.Option(
+            "--no-messages",
+            help="Set include_messages=false to omit transcript messages.",
+        ),
+    ] = False,
+    idempotency_key: Annotated[
+        str | None,
+        typer.Option(
+            "--idempotency-key",
+            help="Explicit Idempotency-Key header (defaults to a fresh random key "
+            "per invocation, echoed to stderr).",
+        ),
+    ] = None,
+) -> None:
+    """Submit an asynchronous POST /v1/jobs job."""
+    turn_opts = _TurnOptions(
+        agent=agent,
+        prompt=prompt,
+        prompt_file=prompt_file,
+        cwd=cwd,
+        repo=repo,
+        workspace_root=workspace_root,
+        model=model,
+        effort=effort,
+        max_turns=max_turns,
+        permission_mode=permission_mode,
+        allowed_tool=allowed_tool,
+        fast_mode=fast_mode,
+        no_sandbox=no_sandbox,
+        codex_sandbox=codex_sandbox,
+        network_access=network_access,
+        service_tier=service_tier,
+        timeout_seconds=timeout_seconds,
+        no_messages=no_messages,
     )
-    return resp, resp.status < HTTP_ERROR_MIN
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        body = _build_turn_body(turn_opts, resolved.workspace_root)
+        key = idempotency_key or new_idempotency_key()
+        if not idempotency_key:
+            typer.echo(f"Idempotency-Key: {key}", err=True)
+        resp = request_json(
+            resolved.base_url,
+            "POST",
+            "/v1/jobs",
+            api_key=resolved.api_key,
+            body=body,
+            extra_headers={"Idempotency-Key": key},
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "job", _run, workspace_root=workspace_root)
 
 
-def _cmd_query(args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    body = _build_turn_body(args, ctx.workspace_root)
-    resp = request_json(
-        ctx.base_url,
-        "POST",
-        "/v1/query",
-        api_key=ctx.api_key,
-        body=body,
-        timeout=ctx.timeout,
-    )
-    return resp, resp.status < HTTP_ERROR_MIN
+@app.command("jobs")
+def cmd_jobs(
+    ctx: typer.Context,
+    status: Annotated[
+        JobStatus | None, typer.Option("--status", help="Filter by job status.")
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option("--limit", help="Maximum number of jobs to return.")
+    ] = None,
+) -> None:
+    """List jobs via GET /v1/jobs."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        params: dict[str, str] = {}
+        if status:
+            params["status"] = status.value
+        if limit is not None:
+            params["limit"] = str(limit)
+        qs = f"?{urlencode(params)}" if params else ""
+        resp = request_json(
+            resolved.base_url,
+            "GET",
+            f"/v1/jobs{qs}",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "jobs", _run)
 
 
-def _cmd_job(args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    body = _build_turn_body(args, ctx.workspace_root)
-    key = args.idempotency_key or new_idempotency_key()
-    if not args.idempotency_key:
-        sys.stderr.write(f"Idempotency-Key: {key}\n")
-    resp = request_json(
-        ctx.base_url,
-        "POST",
-        "/v1/jobs",
-        api_key=ctx.api_key,
-        body=body,
-        extra_headers={"Idempotency-Key": key},
-        timeout=ctx.timeout,
-    )
-    return resp, resp.status < HTTP_ERROR_MIN
+@app.command("job-status")
+def cmd_job_status(
+    ctx: typer.Context,
+    job_id: Annotated[str, typer.Argument(help="Job identifier.")],
+) -> None:
+    """Fetch GET /v1/jobs/<job_id>."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        encoded = quote(job_id, safe="")
+        resp = request_json(
+            resolved.base_url,
+            "GET",
+            f"/v1/jobs/{encoded}",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "job-status", _run)
 
 
-def _cmd_jobs(args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    params: dict[str, str] = {}
-    if args.status:
-        params["status"] = args.status
-    if args.limit is not None:
-        params["limit"] = str(args.limit)
-    qs = f"?{urlencode(params)}" if params else ""
-    resp = request_json(
-        ctx.base_url, "GET", f"/v1/jobs{qs}", api_key=ctx.api_key, timeout=ctx.timeout
-    )
-    return resp, resp.status < HTTP_ERROR_MIN
+@app.command("job-wait")
+def cmd_job_wait(
+    ctx: typer.Context,
+    job_id: Annotated[str, typer.Argument(help="Job identifier.")],
+    poll_interval: Annotated[
+        float, typer.Option("--poll-interval", help="Seconds between status polls.")
+    ] = DEFAULT_POLL_INTERVAL,
+    wait_timeout: Annotated[
+        float, typer.Option("--wait-timeout", help="Maximum total seconds to wait.")
+    ] = DEFAULT_WAIT_TIMEOUT,
+) -> None:
+    """Poll GET /v1/jobs/<job_id> until done."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp, terminal = wait_for_job(
+            resolved.base_url,
+            job_id,
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+            poll_interval=poll_interval,
+            wait_timeout=wait_timeout,
+        )
+        return resp, terminal == JobStatus.SUCCEEDED.value
+
+    _execute(ctx, "job-wait", _run)
 
 
-def _cmd_job_status(
-    args: argparse.Namespace, ctx: _Context
-) -> tuple[HttpResponse, bool]:
-    encoded = quote(args.job_id, safe="")
-    resp = request_json(
-        ctx.base_url,
-        "GET",
-        f"/v1/jobs/{encoded}",
-        api_key=ctx.api_key,
-        timeout=ctx.timeout,
-    )
-    return resp, resp.status < HTTP_ERROR_MIN
+@app.command("job-cancel")
+def cmd_job_cancel(
+    ctx: typer.Context,
+    job_id: Annotated[str, typer.Argument(help="Job identifier.")],
+) -> None:
+    """Cancel a job via POST /v1/jobs/<job_id>/cancel."""
 
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        encoded = quote(job_id, safe="")
+        resp = request_json(
+            resolved.base_url,
+            "POST",
+            f"/v1/jobs/{encoded}/cancel",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
 
-def _cmd_job_wait(args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
-    resp, terminal = wait_for_job(
-        ctx.base_url,
-        args.job_id,
-        api_key=ctx.api_key,
-        timeout=ctx.timeout,
-        poll_interval=args.poll_interval,
-        wait_timeout=args.wait_timeout,
-    )
-    return resp, terminal == "succeeded"
-
-
-def _cmd_job_cancel(
-    args: argparse.Namespace, ctx: _Context
-) -> tuple[HttpResponse, bool]:
-    encoded = quote(args.job_id, safe="")
-    resp = request_json(
-        ctx.base_url,
-        "POST",
-        f"/v1/jobs/{encoded}/cancel",
-        api_key=ctx.api_key,
-        timeout=ctx.timeout,
-    )
-    return resp, resp.status < HTTP_ERROR_MIN
-
-
-_HANDLERS: dict[
-    str, Callable[[argparse.Namespace, _Context], tuple[HttpResponse, bool]]
-] = {
-    "health": _cmd_health,
-    "info": _cmd_info,
-    "agents": _cmd_agents,
-    "rate-limits": _cmd_rate_limits,
-    "query": _cmd_query,
-    "job": _cmd_job,
-    "jobs": _cmd_jobs,
-    "job-status": _cmd_job_status,
-    "job-wait": _cmd_job_wait,
-    "job-cancel": _cmd_job_cancel,
-}
+    _execute(ctx, "job-cancel", _run)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -697,17 +1013,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         Process exit code (``0`` on success, ``1`` on HTTP or client error).
     """
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    code = 0
     try:
-        ctx = _resolve_context(args)
-        resp, ok = _HANDLERS[args.command](args, ctx)
-        out_file = Path(args.out_file) if args.out_file else None
-        output = _format_response(
-            resp, out_file=out_file, max_stdout_chars=args.max_stdout_chars
-        )
-    except ClientError as exc:
-        sys.stderr.write(f"error: {exc}\n")
-        return 1
-    sys.stdout.write(output + "\n")
-    return 0 if ok else 1
+        app(args=args, prog_name="agsrv-client")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    return code
