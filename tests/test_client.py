@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -751,6 +752,12 @@ def test_wait_for_job_times_out_at_exact_deadline(
     assert seen_timeouts == [2.0]
 
 
+def _plain_stderr(capsys: pytest.CaptureFixture[str]) -> str:
+    """Return captured stderr with ANSI escapes stripped and space collapsed."""
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().err)
+    return " ".join(plain.split())
+
+
 class _ExplodingStdin:
     """Stdin stand-in that fails the test if anything reads from it."""
 
@@ -766,8 +773,6 @@ def test_main_option_validation_and_click_errors(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Usage errors exit 2 before any input read; invalid args exit 2 too."""
-    monkeypatch.delenv("FORCE_COLOR", raising=False)
-    monkeypatch.setenv("NO_COLOR", "1")
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text("hello", encoding="utf-8")
 
@@ -783,9 +788,7 @@ def test_main_option_validation_and_click_errors(
         str(prompt_file),
     ])
     assert rc == 2
-    assert (
-        "--prompt and --prompt-file are mutually exclusive" in capsys.readouterr().err
-    )
+    assert "--prompt and --prompt-file are mutually exclusive" in _plain_stderr(capsys)
 
     rc = client.main([
         "--base-url",
@@ -795,7 +798,7 @@ def test_main_option_validation_and_click_errors(
         "claude",
     ])
     assert rc == 2
-    assert "one of --prompt or --prompt-file is required" in capsys.readouterr().err
+    assert "one of --prompt or --prompt-file is required" in _plain_stderr(capsys)
 
     rc = client.main([
         "--base-url",
@@ -811,7 +814,7 @@ def test_main_option_validation_and_click_errors(
         "dceoy/agsrv",
     ])
     assert rc == 2
-    assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+    assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
 
     monkeypatch.setattr("sys.stdin", _ExplodingStdin())
     rc = client.main([
@@ -828,7 +831,7 @@ def test_main_option_validation_and_click_errors(
         "dceoy/agsrv",
     ])
     assert rc == 2
-    assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+    assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
 
     rc = client.main([
         "--base-url",
@@ -842,9 +845,7 @@ def test_main_option_validation_and_click_errors(
         "-",
     ])
     assert rc == 2
-    assert (
-        "--prompt and --prompt-file are mutually exclusive" in capsys.readouterr().err
-    )
+    assert "--prompt and --prompt-file are mutually exclusive" in _plain_stderr(capsys)
 
     rc = client.main([
         "--base-url",
@@ -854,11 +855,11 @@ def test_main_option_validation_and_click_errors(
         "claude",
     ])
     assert rc == 2
-    assert "one of --prompt or --prompt-file is required" in capsys.readouterr().err
+    assert "one of --prompt or --prompt-file is required" in _plain_stderr(capsys)
 
     rc = client.main(["query", "--agent", "invalid-agent", "--prompt", "hi"])
     assert rc == 2
-    assert "invalid-agent" in capsys.readouterr().err
+    assert "invalid-agent" in _plain_stderr(capsys)
 
 
 def test_main_empty_cwd_repo_conflict_exits_2_without_request(
@@ -867,8 +868,6 @@ def test_main_empty_cwd_repo_conflict_exits_2_without_request(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Empty --cwd/--repo values still conflict in job and query (exit 2)."""
-    monkeypatch.delenv("FORCE_COLOR", raising=False)
-    monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr("sys.stdin", _ExplodingStdin())
     permutations = [("work", ""), ("", "dceoy/agsrv")]
     for command in ("job", "query"):
@@ -887,5 +886,5 @@ def test_main_empty_cwd_repo_conflict_exits_2_without_request(
                 repo_value,
             ])
             assert rc == 2
-            assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+            assert "--cwd and --repo are mutually exclusive" in _plain_stderr(capsys)
     assert stub_server.requests == []
