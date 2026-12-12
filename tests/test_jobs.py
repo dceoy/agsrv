@@ -656,7 +656,9 @@ def test_oversized_results_preserve_success(
     """A completed coding run must not become failed due to an oversized transcript."""
     app = create_app(_settings(tmp_path, jobs_max_result_bytes=max_bytes))
 
-    async def oversized_result(_body: object, _cwd: object) -> dict[str, Any]:
+    async def oversized_result(
+        _body: object, _cwd: object, _lease: object
+    ) -> dict[str, Any]:
         await asyncio.sleep(0)
         result: dict[str, Any] = {
             "agent": "claude",

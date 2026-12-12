@@ -331,13 +331,24 @@ async def test_job_rechecks_after_slot_wait(
         else CodexQueryRequest.model_validate(CODEX)
     )
     admitted = app.state.anchors.admit(tmp_path)
-    task = asyncio.create_task(app.state.jobs._execute(body, admitted))
+    jobs = app.state.jobs
+
+    async def run() -> dict[str, object]:
+        lease = await jobs._acquire_turn(body, admitted.path, "job")
+        try:
+            return await jobs._execute(body, admitted, lease)
+        finally:
+            lease.release()
+            await jobs._release_workspace(admitted.path)
+
+    task = asyncio.create_task(run())
     await asyncio.sleep(0)
     assert not task.done()
     semaphore.release()
     with pytest.raises(HTTPException) as error:
         await task
     assert error.value.status_code == 503
+    assert not jobs.workspaces
     admitted.close()
     _clean(app, tmp_path)
 

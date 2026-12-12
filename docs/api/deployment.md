@@ -124,8 +124,11 @@ stable `Idempotency-Key`. Poll `GET /v1/jobs/{job_id}` without holding open a
 connection. Back up the SQLite WAL database (including its WAL file) and avoid
 multi-worker uvicorn: an exclusive sibling lock file rejects concurrent
 processes sharing the database. Synchronous queries share the same workspace
-lease as queued jobs. Jobs are in-process: a server restart marks uncompleted
-jobs `interrupted` and never retries them automatically. Default completed-job
+lease as queued jobs. Jobs are in-process. A graceful shutdown marks every
+unfinished job `interrupted`. After an abrupt exit (crash or SIGKILL), jobs that
+had started become `interrupted` on the next start, while jobs that were still
+queued are re-validated and run again, so retry with the original
+`Idempotency-Key` rather than a new one. Default completed-job
 retention is 24 hours. All holders of the same bearer token can inspect jobs
 created with that token; do not share credentials across untrusted tenants.
 

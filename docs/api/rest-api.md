@@ -371,7 +371,9 @@ record expires, key reuse can create a new job.
 `GET /v1/jobs/{job_id}` returns `job_id`, `agent`, `status`,
 `created_at`, `started_at`, `finished_at`, `result`, and `error`.
 Statuses are `queued`, `running`, `succeeded`, `failed`, `cancelled`,
-or `interrupted`. `result` contains the normalized Claude, Codex or Muse response
+or `interrupted`. A job stays `queued` until it holds both a concurrency slot
+for its agent and its workspace lease, so jobs for a busy agent never hold up
+jobs for other agents. `result` contains the normalized Claude, Codex or Muse response
 only on completion. Agent-level errors become `failed` with a retained result;
 transport failures and deadlines have sanitized `error.code` values.
 `POST /v1/jobs/{job_id}/cancel` is idempotent: queued jobs stop immediately,
@@ -398,8 +400,19 @@ instances if isolation between clients is needed. No raw internal errors or
 credentials are included in job status.
 
 The in-process scheduler **does not guarantee completion across a server
-restart**. On restart both queued and running jobs become `interrupted`
-without replaying side effects; completed results remain until expiry.
+restart**, and what happens depends on how the server stopped:
+
+- **Graceful shutdown** (SIGTERM, SIGINT) cancels every unfinished job: queued
+  and running jobs both become `interrupted` (`server_interrupted`).
+- **Abrupt termination** (crash, SIGKILL, power loss) leaves records unfinished.
+  On the next start, jobs that had started become `interrupted` without
+  replaying side effects. Jobs that were still queued (`started_at` is null)
+  are re-validated against the current policy and **run again**; one that no
+  longer validates or lacks free space fails with `revalidation_failed`, and
+  any beyond `AGSRV_JOBS_MAX_PENDING` fail with `queue_full`.
+
+Retry with the same `Idempotency-Key` instead of a new key after a crash, so a
+rescheduled job is not run twice. Completed results remain until expiry.
 The old SSE stream endpoint is deliberately removed.
 
 ## Errors

@@ -430,8 +430,9 @@ A result with `is_error: true` is recorded as `failed`. Error codes are
 sanitized. Non-terminal jobs are bounded, and queue saturation returns 429
 with `Retry-After`. Expired terminal records and idempotency keys are removed
 after 24 hours by default. Jobs run in-process and **do not survive process
-termination**: after restart, jobs that had started (`running`) become
-`interrupted` without replaying filesystem or Git side effects. Jobs that were
+termination**. A graceful shutdown (SIGTERM, SIGINT) marks every unfinished
+job, queued or running, `interrupted`. After an abrupt exit, jobs that had
+started (`running`) become `interrupted` on the next start without replaying filesystem or Git side effects. Jobs that were
 queued but never started (`started_at` is null) are re-validated against the
 current policy and re-scheduled; one that no longer validates fails with
 `revalidation_failed` (this includes a job whose explicit `cwd` was an empty
