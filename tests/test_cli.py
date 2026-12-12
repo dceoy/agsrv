@@ -103,7 +103,8 @@ def test_server_equals_form_and_help(
 
     for args in (["server", "--help"], ["server", "-h"]):
         assert cli.main(args) == 0, args
-        assert "--host" in capsys.readouterr().out
+        plain_out = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
+        assert "--host" in plain_out
     run.assert_not_called()
 
 
