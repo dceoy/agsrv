@@ -321,7 +321,7 @@ def _validate_turn_options(
     if prompt is None and prompt_file is None:
         msg = "one of --prompt or --prompt-file is required"
         raise typer.BadParameter(msg)
-    if cwd and repo:
+    if cwd is not None and repo is not None:
         msg = "--cwd and --repo are mutually exclusive"
         raise typer.BadParameter(msg)
 

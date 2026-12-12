@@ -857,3 +857,31 @@ def test_main_option_validation_and_click_errors(
     rc = client.main(["query", "--agent", "invalid-agent", "--prompt", "hi"])
     assert rc == 2
     assert "invalid-agent" in capsys.readouterr().err
+
+
+def test_main_empty_cwd_repo_conflict_exits_2_without_request(
+    stub_server: _StubServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Empty --cwd/--repo values still conflict in job and query (exit 2)."""
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+    permutations = [("work", ""), ("", "dceoy/agsrv")]
+    for command in ("job", "query"):
+        for cwd_value, repo_value in permutations:
+            rc = client.main([
+                "--base-url",
+                stub_server.base_url,
+                command,
+                "--agent",
+                "claude",
+                "--prompt-file",
+                "-",
+                "--cwd",
+                cwd_value,
+                "--repo",
+                repo_value,
+            ])
+            assert rc == 2
+            assert "--cwd and --repo are mutually exclusive" in capsys.readouterr().err
+    assert stub_server.requests == []
