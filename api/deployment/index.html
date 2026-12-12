@@ -122,7 +122,7 @@ setting at it:</p>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>mkdir<span class="w"> </span>-p<span class="w"> </span>~/.agsrv-stage<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>chmod<span class="w"> </span><span class="m">700</span><span class="w"> </span>~/.agsrv-stage
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nv">AGSRV_ALLOW_UNAUTHENTICATED</span><span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="nv">AGSRV_TMP_STAGING_DIRS</span><span class="o">=</span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">=</span><span class="nv">$HOME</span><span class="s2">/.agsrv-stage"</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span>uv<span class="w"> </span>run<span class="w"> </span>uvicorn<span class="w"> </span>agsrv.main:app<span class="w"> </span>--host<span class="w"> </span><span class="m">127</span>.0.0.1<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span>uv<span class="w"> </span>run<span class="w"> </span>agsrv<span class="w"> </span>server
 </code></pre></div>
 <p>The key (here <code>$PWD</code>) must contain the workspace root; if you set
 <code>AGSRV_WORKSPACE_ROOT</code> to something else, use that value (or an ancestor of
@@ -157,7 +157,7 @@ it) as the key instead.</p>
 </code></pre></div>
 <ol>
 <li>
-<p>Run uvicorn on loopback or a private interface, and expose it only through
+<p>Run <code>agsrv server</code> on loopback or a private interface, and expose it only through
    TLS (a reverse proxy) or a private network such as Tailscale or an SSH
    tunnel (<code>ssh -L 8000:127.0.0.1:8000 server</code>).</p>
 </li>
@@ -183,7 +183,7 @@ it) as the key instead.</p>
 <a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="na">User</span><span class="o">=</span><span class="s">agsrv</span>
 <a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="na">WorkingDirectory</span><span class="o">=</span><span class="s">/opt/agsrv</span>
 <a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="na">EnvironmentFile</span><span class="o">=</span><span class="s">/etc/agsrv.env</span>
-<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="na">ExecStart</span><span class="o">=</span><span class="s">/opt/agsrv/.venv/bin/uvicorn agsrv.main:app --host 127.0.0.1 --port 8000</span>
+<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="na">ExecStart</span><span class="o">=</span><span class="s">/opt/agsrv/.venv/bin/agsrv server --host 127.0.0.1 --port 8000</span>
 <a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="na">Restart</span><span class="o">=</span><span class="s">on-failure</span>
 <a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="na">NoNewPrivileges</span><span class="o">=</span><span class="s">true</span>
 <a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a>
@@ -263,11 +263,11 @@ created with that token; do not share credentials across untrusted tenants.</p>
 </code></pre></div>
 <p>A <code>200</code> response with <code>"result": "pong"</code> confirms authentication, Claude
 credentials, and the SDK/CLI path all work.</p>
-<p>You can also use the bundled stdlib-only CLI (<code>agsrv-client</code>):</p>
+<p>You can also use the bundled Typer CLI (<code>agsrv client</code>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">AGSRV_BASE_URL</span><span class="o">=</span>http://127.0.0.1:8000
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv-client<span class="w"> </span>health
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv-client<span class="w"> </span>info
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv-client<span class="w"> </span>query<span class="w"> </span>--agent<span class="w"> </span>claude<span class="w"> </span>--prompt<span class="w"> </span><span class="s2">"Reply with the single word: pong"</span><span class="w"> </span>--max-turns<span class="w"> </span><span class="m">1</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv<span class="w"> </span>client<span class="w"> </span>health
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv<span class="w"> </span>client<span class="w"> </span>info
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>uv<span class="w"> </span>run<span class="w"> </span>agsrv<span class="w"> </span>client<span class="w"> </span>query<span class="w"> </span>--agent<span class="w"> </span>claude<span class="w"> </span>--prompt<span class="w"> </span><span class="s2">"Reply with the single word: pong"</span><span class="w"> </span>--max-turns<span class="w"> </span><span class="m">1</span>
 </code></pre></div></div>
             </div>
         </div>
