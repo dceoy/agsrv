@@ -114,6 +114,16 @@ _VALUE_OPTIONS = frozenset({
     "--workspace-root",
 })
 
+_KNOWN_OPTIONS = _VALUE_OPTIONS | {
+    "--fast-mode",
+    "--help",
+    "--host",
+    "--network-access",
+    "--no-messages",
+    "--no-sandbox",
+    "--port",
+}
+
 
 _CLIENT_COMMANDS = frozenset({
     "agents",
@@ -148,9 +158,16 @@ def _is_option_like(token: str) -> bool:
     option-like, while a multi-word value such as ``--- Review the
     diff`` or a front-matter document starting with ``---`` is a plain
     value that the previous argparse CLI accepted.
+
+    A token whose name before the first ``=`` is a known option (for
+    example ``--cwd=my project``) is option-like even when the attached
+    value contains whitespace, so a missing value cannot swallow it.
     """
     if not token.startswith("--"):
         return False
+    name, separator, _value = token.partition("=")
+    if separator and name in _KNOWN_OPTIONS:
+        return True
     return not any(char.isspace() for char in token)
 
 
@@ -163,7 +180,8 @@ def find_missing_option_value(args: Sequence[str]) -> str | None:
     ``--option=value`` token is never matched here, so literal values
     such as ``--prompt=--help`` stay valid, as does ``--prompt-file -``
     and any multi-word value starting with ``--`` (see
-    :func:`_is_option_like`).
+    :func:`_is_option_like`), except a known ``--name=value`` option
+    whose attached value contains whitespace.
 
     A ``--`` terminator ends option parsing only for the current command
     group: at the root or client group the following subcommand resumes

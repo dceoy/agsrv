@@ -947,6 +947,23 @@ def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
     assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
     assert stub_server.requests == []
 
+    # A known ``--name=value`` option is still a flag in value position
+    # even when its attached value contains whitespace.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--cwd=my project",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
     # Explicit ``--option=value`` literals stay valid values.
     rc = _run_client([
         "--base-url",
@@ -1038,6 +1055,20 @@ def test_main_multi_word_dash_prefixed_value_is_accepted(
     assert rc == 0
     body = json.loads(stub_server.requests[-1].body)
     assert body["prompt"] == "--help me"
+
+    # An unknown ``--name=value`` token with whitespace stays a value.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--custom=value with spaces",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--custom=value with spaces"
 
     request_count = len(stub_server.requests)
     rc = _run_client([
