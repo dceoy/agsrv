@@ -988,6 +988,84 @@ def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
     assert stub_server.requests[-1].path == "/v1/jobs/--help"
 
 
+def test_main_multi_word_dash_prefixed_value_is_accepted(
+    stub_server: _StubServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A multi-word value starting with ``--`` is a value, not a flag.
+
+    argparse accepts a ``-``-prefixed token containing whitespace as an
+    option value, so prompts such as ``--- Review the diff`` or a
+    front-matter document must still submit. A single-token flag-like
+    value keeps failing as a missing option value.
+    """
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--- Review the diff below",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--- Review the diff below"
+
+    front_matter = "---\ntitle: example\n---\nReview the diff below."
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        front_matter,
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == front_matter
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help me",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "--help me"
+
+    request_count = len(stub_server.requests)
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--unknown-flag",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+    assert len(stub_server.requests) == request_count
+
+
 def test_main_group_terminator_resumes_child_validation(
     stub_server: _StubServer,
     monkeypatch: pytest.MonkeyPatch,

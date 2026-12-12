@@ -138,6 +138,22 @@ _COMMAND_DEPTHS: list[dict[str, int]] = [
 _LEAF_DEPTH = 2
 
 
+def _is_option_like(token: str) -> bool:
+    """Return whether *token* looks like a flag rather than a value.
+
+    A token is option-like only when it starts with ``--`` and contains
+    no whitespace, mirroring the rule argparse applies to the token
+    after a value-taking option. Single-token flags (known options such
+    as ``--help`` or ``--no-messages`` and unknown ones alike) stay
+    option-like, while a multi-word value such as ``--- Review the
+    diff`` or a front-matter document starting with ``---`` is a plain
+    value that the previous argparse CLI accepted.
+    """
+    if not token.startswith("--"):
+        return False
+    return not any(char.isspace() for char in token)
+
+
 def find_missing_option_value(args: Sequence[str]) -> str | None:
     """Find a value-taking option whose value is a following flag.
 
@@ -145,7 +161,9 @@ def find_missing_option_value(args: Sequence[str]) -> str | None:
     recognized flag (for example ``--idempotency-key --no-messages``),
     which can silently submit work with a mangled value. An explicit
     ``--option=value`` token is never matched here, so literal values
-    such as ``--prompt=--help`` stay valid, as does ``--prompt-file -``.
+    such as ``--prompt=--help`` stay valid, as does ``--prompt-file -``
+    and any multi-word value starting with ``--`` (see
+    :func:`_is_option_like`).
 
     A ``--`` terminator ends option parsing only for the current command
     group: at the root or client group the following subcommand resumes
@@ -170,7 +188,7 @@ def find_missing_option_value(args: Sequence[str]) -> str | None:
             index += 1
             continue
         if arg in _VALUE_OPTIONS:
-            if index + 1 >= len(args) or args[index + 1].startswith("--"):
+            if index + 1 >= len(args) or _is_option_like(args[index + 1]):
                 return arg
             index += 2
             continue
