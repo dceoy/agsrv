@@ -467,7 +467,9 @@ record expires, key reuse can create a new job.</p>
 <p><code>GET /v1/jobs/{job_id}</code> returns <code>job_id</code>, <code>agent</code>, <code>status</code>,
 <code>created_at</code>, <code>started_at</code>, <code>finished_at</code>, <code>result</code>, and <code>error</code>.
 Statuses are <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code>,
-or <code>interrupted</code>. <code>result</code> contains the normalized Claude, Codex or Muse response
+or <code>interrupted</code>. A job stays <code>queued</code> until it holds both a concurrency slot
+for its agent and its workspace lease, so jobs for a busy agent never hold up
+jobs for other agents. <code>result</code> contains the normalized Claude, Codex or Muse response
 only on completion. Agent-level errors become <code>failed</code> with a retained result;
 transport failures and deadlines have sanitized <code>error.code</code> values.
 <code>POST /v1/jobs/{job_id}/cancel</code> is idempotent: queued jobs stop immediately,
@@ -492,8 +494,19 @@ the same API key can read the same jobs</strong>; use separate server credential
 instances if isolation between clients is needed. No raw internal errors or
 credentials are included in job status.</p>
 <p>The in-process scheduler <strong>does not guarantee completion across a server
-restart</strong>. On restart both queued and running jobs become <code>interrupted</code>
-without replaying side effects; completed results remain until expiry.
+restart</strong>, and what happens depends on how the server stopped:</p>
+<ul>
+<li><strong>Graceful shutdown</strong> (SIGTERM, SIGINT) cancels every unfinished job: queued
+  and running jobs both become <code>interrupted</code> (<code>server_interrupted</code>).</li>
+<li><strong>Abrupt termination</strong> (crash, SIGKILL, power loss) leaves records unfinished.
+  On the next start, jobs that had started become <code>interrupted</code> without
+  replaying side effects. Jobs that were still queued (<code>started_at</code> is null)
+  are re-validated against the current policy and <strong>run again</strong>; one that no
+  longer validates or lacks free space fails with <code>revalidation_failed</code>, and
+  any beyond <code>AGSRV_JOBS_MAX_PENDING</code> fail with <code>queue_full</code>.</li>
+</ul>
+<p>Retry with the same <code>Idempotency-Key</code> instead of a new key after a crash, so a
+rescheduled job is not run twice. Completed results remain until expiry.
 The old SSE stream endpoint is deliberately removed.</p>
 <h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h2>
 <table>
