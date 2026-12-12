@@ -585,13 +585,13 @@ class JobManager:
             HTTPException: 409 ``workspace_busy`` if ``wait`` elapses.
         """
         async with self.workspace_condition:
+            # Check and claim in this task: before Python 3.12, wait_for() runs
+            # the check in another task, and a job could claim in between.
             try:
-                await asyncio.wait_for(
-                    self.workspace_condition.wait_for(
+                async with asyncio.timeout(wait):
+                    await self.workspace_condition.wait_for(
                         lambda: self._workspace_free(cwd)
-                    ),
-                    wait,
-                )
+                    )
             except TimeoutError:
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,

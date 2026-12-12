@@ -264,3 +264,24 @@ async def test_agy_job_slot_follows_claimed_child(
     assert not app.state.jobs.workspaces
     await app.state.jobs.stop()
     await app.state.anchors.aclose()
+
+
+@pytest.mark.asyncio
+async def test_query_and_job_never_share_a_workspace(tmp_path: Path) -> None:
+    """A query's free check and claim happen in one step a job cannot split."""
+    app = create_app(_settings(tmp_path, codex_max_concurrency=1))
+    jobs = app.state.jobs
+    semaphore: asyncio.Semaphore = app.state.codex_semaphore
+    await semaphore.acquire()
+    body = CodexQueryRequest(agent="codex", prompt="x", cwd=".")
+    job = asyncio.create_task(jobs._acquire_turn(body, tmp_path, "job"))  # pyright: ignore[reportPrivateUsage]
+    await asyncio.sleep(0)
+    # The job gets its slot while the query wakes up to claim the workspace.
+    asyncio.get_running_loop().call_soon(semaphore.release)
+    async with jobs.workspace(tmp_path, wait=5):
+        await asyncio.sleep(0.01)
+        assert not job.done()
+    lease = await asyncio.wait_for(job, 1)
+    lease.release()
+    await jobs._release_workspace(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    assert not jobs.workspaces
