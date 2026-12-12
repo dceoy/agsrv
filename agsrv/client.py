@@ -84,6 +84,7 @@ app = typer.Typer(
     name="client",
     help="HTTP client CLI for agsrv.",
     no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 
 _VALUE_OPTIONS = frozenset({
@@ -95,6 +96,7 @@ _VALUE_OPTIONS = frozenset({
     "--cwd",
     "--effort",
     "--env-file",
+    "--host",
     "--idempotency-key",
     "--limit",
     "--max-stdout-chars",
@@ -103,6 +105,7 @@ _VALUE_OPTIONS = frozenset({
     "--out-file",
     "--permission-mode",
     "--poll-interval",
+    "--port",
     "--prompt",
     "--prompt-file",
     "--repo",
@@ -119,11 +122,9 @@ _KNOWN_SHORT_FLAGS = frozenset({"-h"})
 _KNOWN_OPTIONS = _VALUE_OPTIONS | {
     "--fast-mode",
     "--help",
-    "--host",
     "--network-access",
     "--no-messages",
     "--no-sandbox",
-    "--port",
 }
 
 
