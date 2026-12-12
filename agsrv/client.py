@@ -115,6 +115,29 @@ _VALUE_OPTIONS = frozenset({
 })
 
 
+_CLIENT_COMMANDS = frozenset({
+    "agents",
+    "health",
+    "info",
+    "job",
+    "job-cancel",
+    "job-status",
+    "job-wait",
+    "jobs",
+    "query",
+    "rate-limits",
+})
+# Plain tokens that descend from the root group (depth 0) or the client
+# group (depth 1) to the next depth; leaf commands land at depth 2. Client
+# leaf names are also recognised at the root so a client-level argument
+# vector scans the same way as the full top-level one.
+_COMMAND_DEPTHS: list[dict[str, int]] = [
+    {"client": 1, "server": 2, **dict.fromkeys(_CLIENT_COMMANDS, 2)},
+    dict.fromkeys(_CLIENT_COMMANDS, 2),
+]
+_LEAF_DEPTH = 2
+
+
 def find_missing_option_value(args: Sequence[str]) -> str | None:
     """Find a value-taking option whose value is a following flag.
 
@@ -124,6 +147,12 @@ def find_missing_option_value(args: Sequence[str]) -> str | None:
     ``--option=value`` token is never matched here, so literal values
     such as ``--prompt=--help`` stay valid, as does ``--prompt-file -``.
 
+    A ``--`` terminator ends option parsing only for the current command
+    group: at the root or client group the following subcommand resumes
+    normal option parsing, so validation continues in the child. At a
+    leaf command ``--`` ends the scan entirely, preserving positionals
+    such as ``job-status -- --help``.
+
     Args:
         args: Argument vector to scan (excluding the program name).
 
@@ -131,16 +160,22 @@ def find_missing_option_value(args: Sequence[str]) -> str | None:
         The first option missing its value, or ``None`` when every
             value-taking option is followed by a plain value.
     """
+    depth = 0
     index = 0
     while index < len(args):
         arg = args[index]
         if arg == "--":
-            break
+            if depth == _LEAF_DEPTH:
+                break
+            index += 1
+            continue
         if arg in _VALUE_OPTIONS:
             if index + 1 >= len(args) or args[index + 1].startswith("--"):
                 return arg
             index += 2
             continue
+        if depth < _LEAF_DEPTH and not arg.startswith("-"):
+            depth = _COMMAND_DEPTHS[depth].get(arg, depth)
         index += 1
     return None
 

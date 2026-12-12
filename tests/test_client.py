@@ -986,3 +986,119 @@ def test_main_flag_in_value_position_exits_2_without_stdin_or_request(
     ])
     assert rc == 0
     assert stub_server.requests[-1].path == "/v1/jobs/--help"
+
+
+def test_main_group_terminator_resumes_child_validation(
+    stub_server: _StubServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A group ``--`` resumes validation in the child command (exit 2).
+
+    Typer treats ``--`` at the root or client group as ending only that
+    group's options, so a flag in a value position in the child must
+    still fail before stdin is read or any request is sent. A leaf
+    ``--`` still ends option scanning for its positionals.
+    """
+    monkeypatch.setattr("sys.stdin", _ExplodingStdin())
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--no-messages",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = cli.main([
+        "--",
+        "client",
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt-file",
+        "-",
+        "--idempotency-key",
+        "--no-messages",
+    ])
+    assert rc == 2
+    assert "argument --idempotency-key: expected one argument" in _plain_stderr(capsys)
+
+    rc = cli.main([
+        "--",
+        "client",
+        "--base-url",
+        stub_server.base_url,
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+
+    rc = cli.main([
+        "--",
+        "client",
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "--help",
+    ])
+    assert rc == 2
+    assert "argument --prompt: expected one argument" in _plain_stderr(capsys)
+    assert stub_server.requests == []
+
+    # Valid options after a group ``--`` still submit.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "query",
+        "--agent",
+        "claude",
+        "--prompt",
+        "hi",
+    ])
+    assert rc == 0
+    body = json.loads(stub_server.requests[-1].body)
+    assert body["prompt"] == "hi"
+
+    # A leaf ``--`` after a group ``--`` keeps the positional literal.
+    rc = _run_client([
+        "--base-url",
+        stub_server.base_url,
+        "--",
+        "job-status",
+        "--",
+        "--help",
+    ])
+    assert rc == 0
+    assert stub_server.requests[-1].path == "/v1/jobs/--help"
