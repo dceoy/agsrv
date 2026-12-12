@@ -165,12 +165,13 @@ def test_resolve_repo_cwd() -> None:
             client.resolve_repo_cwd(bad)
 
 
-def test_idempotency_key_is_canonical() -> None:
-    """idempotency_key_for is invariant to key insertion order."""
-    k1 = client.idempotency_key_for({"b": 2, "a": 1})
-    k2 = client.idempotency_key_for({"a": 1, "b": 2})
-    assert k1 == k2
+def test_new_idempotency_key_is_fresh_random() -> None:
+    """new_idempotency_key returns a distinct agsrv- key on every call."""
+    k1 = client.new_idempotency_key()
+    k2 = client.new_idempotency_key()
     assert k1.startswith("agsrv-")
+    assert k2.startswith("agsrv-")
+    assert k1 != k2
 
 
 def test_request_json_scheme_validation_https_and_errors(
@@ -521,7 +522,23 @@ def test_main_jobs_lifecycle(
         "do work",
     ])
     assert rc == 0
-    assert stub_server.requests[-1].headers["idempotency-key"].startswith("agsrv-")
+    default_key = stub_server.requests[-1].headers["idempotency-key"]
+    assert default_key.startswith("agsrv-")
+    assert f"Idempotency-Key: {default_key}" in capsys.readouterr().err
+
+    stub_server.enqueue(202, {"job_id": "j-1b"})
+    rc = client.main([
+        "--base-url",
+        stub_server.base_url,
+        "job",
+        "--agent",
+        "claude",
+        "--prompt",
+        "do work",
+    ])
+    assert rc == 0
+    capsys.readouterr()
+    assert stub_server.requests[-1].headers["idempotency-key"] != default_key
 
     stub_server.enqueue(202, {"job_id": "j-2"})
     rc = client.main([
@@ -603,3 +620,132 @@ def test_main_jobs_lifecycle(
     ])
     assert rc == 1
     capsys.readouterr()
+
+
+def test_wait_for_job_stops_polling_at_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for_job bounds each request by the remaining budget and stops polling.
+
+    When the sleep lands on the deadline, no extra GET is issued after it.
+    """
+    now = [100.0]
+    timeouts: list[float] = []
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def _fake_request_json(
+        _base_url: str,
+        _method: str,
+        _path: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 0.0,
+    ) -> client.HttpResponse:
+        assert api_key is None
+        timeouts.append(timeout)
+        return client.HttpResponse(status=200, body=b'{"status": "running"}')
+
+    monkeypatch.setattr(client, "_monotonic", _fake_monotonic)
+    monkeypatch.setattr(client, "_sleep", _fake_sleep)
+    monkeypatch.setattr(client, "request_json", _fake_request_json)
+
+    _resp, terminal = client.wait_for_job(
+        "http://127.0.0.1:8000",
+        "j-1",
+        api_key=None,
+        timeout=60.0,
+        poll_interval=1.0,
+        wait_timeout=2.0,
+    )
+    assert terminal is None
+    assert timeouts == [2.0, 1.0]
+
+
+def test_wait_for_job_rejects_late_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for_job does not accept a terminal status arriving past the deadline."""
+    now = [100.0]
+    seen_timeouts: list[float] = []
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def _fake_request_json(
+        _base_url: str,
+        _method: str,
+        _path: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 0.0,
+    ) -> client.HttpResponse:
+        assert api_key is None
+        seen_timeouts.append(timeout)
+        now[0] += 10.0
+        return client.HttpResponse(status=200, body=b'{"status": "succeeded"}')
+
+    monkeypatch.setattr(client, "_monotonic", _fake_monotonic)
+    monkeypatch.setattr(client, "_sleep", _fake_sleep)
+    monkeypatch.setattr(client, "request_json", _fake_request_json)
+
+    resp, terminal = client.wait_for_job(
+        "http://127.0.0.1:8000",
+        "j-1",
+        api_key=None,
+        timeout=60.0,
+        poll_interval=1.0,
+        wait_timeout=2.0,
+    )
+    assert terminal is None
+    assert seen_timeouts == [2.0]
+    assert resp.json() == {"status": "succeeded"}
+
+
+def test_wait_for_job_times_out_at_exact_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for_job times out on a non-terminal response arriving at the deadline."""
+    now = [100.0]
+    seen_timeouts: list[float] = []
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def _fake_request_json(
+        _base_url: str,
+        _method: str,
+        _path: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 0.0,
+    ) -> client.HttpResponse:
+        assert api_key is None
+        seen_timeouts.append(timeout)
+        now[0] += 2.0
+        return client.HttpResponse(status=200, body=b'{"status": "running"}')
+
+    monkeypatch.setattr(client, "_monotonic", _fake_monotonic)
+    monkeypatch.setattr(client, "_sleep", _fake_sleep)
+    monkeypatch.setattr(client, "request_json", _fake_request_json)
+
+    _resp, terminal = client.wait_for_job(
+        "http://127.0.0.1:8000",
+        "j-1",
+        api_key=None,
+        timeout=60.0,
+        poll_interval=1.0,
+        wait_timeout=2.0,
+    )
+    assert terminal is None
+    assert seen_timeouts == [2.0]

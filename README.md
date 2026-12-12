@@ -64,9 +64,10 @@ curl -sS https://agsrv.example.net/v1/jobs \
 ```
 
 Or use the bundled stdlib-only CLI (`agsrv-client`), which reads
-`AGSRV_BASE_URL` and `AGSRV_API_KEY` (or `--env-file`), generates deterministic
-`Idempotency-Key` headers for jobs, supports `--out-file` for full JSON output,
-and polls durable jobs with `job-wait`:
+`AGSRV_BASE_URL` and `AGSRV_API_KEY` (or `--env-file`), generates a fresh
+random `Idempotency-Key` for each job (echoed to stderr; pass
+`--idempotency-key` to reuse one across retries of one submission), supports
+`--out-file` for full JSON output, and polls durable jobs with `job-wait`:
 
 ```sh
 export AGSRV_BASE_URL=https://agsrv.example.net

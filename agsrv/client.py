@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import http.client
 import json
 import os
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -39,6 +39,7 @@ JOB_STATUSES = (
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _sleep = time.sleep
+_monotonic = time.monotonic
 
 
 class ClientError(Exception):
@@ -139,18 +140,17 @@ def resolve_repo_cwd(repo: str, workspace_root: str | None = None) -> str:
     return relative
 
 
-def idempotency_key_for(body: dict[str, object]) -> str:
-    """Derive a deterministic ``Idempotency-Key`` from a canonical JSON body.
+def new_idempotency_key() -> str:
+    """Generate a fresh random ``Idempotency-Key`` for one job submission.
 
-    Args:
-        body: Request payload dictionary.
+    A new key per invocation keeps intentional re-runs of an identical
+    request from replaying the retained job; callers that need retry-safe
+    submission pass an explicit ``--idempotency-key`` instead.
 
     Returns:
-        Stable ASCII idempotency key prefixed with ``agsrv-``.
+        Random ASCII idempotency key prefixed with ``agsrv-``.
     """
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()[:24]
-    return f"agsrv-{digest}"
+    return f"agsrv-{uuid.uuid4().hex}"
 
 
 def request_json(
@@ -327,16 +327,22 @@ def wait_for_job(
         Tuple of the last :class:`HttpResponse` and the terminal job status (or
         ``None`` on HTTP error or wait timeout).
     """
-    deadline = time.monotonic() + wait_timeout
+    deadline = _monotonic() + wait_timeout
     encoded_id = quote(job_id, safe="")
+    last_resp: HttpResponse | None = None
     while True:
+        remaining = deadline - _monotonic()
+        if remaining <= 0 and last_resp is not None:
+            return last_resp, None
+        request_timeout = timeout if remaining <= 0 else min(timeout, remaining)
         resp = request_json(
             base_url,
             "GET",
             f"/v1/jobs/{encoded_id}",
             api_key=api_key,
-            timeout=timeout,
+            timeout=request_timeout,
         )
+        last_resp = resp
         if resp.status >= HTTP_ERROR_MIN:
             return resp, None
         data = resp.json()
@@ -345,9 +351,11 @@ def wait_for_job(
             if isinstance(data, dict)
             else None
         )
+        if _monotonic() > deadline:
+            return resp, None
         if isinstance(status, str) and status in TERMINAL_STATUSES:
             return resp, status
-        remaining = deadline - time.monotonic()
+        remaining = deadline - _monotonic()
         if remaining <= 0:
             return resp, None
         _sleep(min(poll_interval, remaining))
@@ -477,7 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_turn_arguments(job)
     job.add_argument(
         "--idempotency-key",
-        help="Explicit Idempotency-Key header (defaults to SHA-256 of request body).",
+        help="Explicit Idempotency-Key header (defaults to a fresh random key "
+        "per invocation, echoed to stderr).",
     )
 
     jobs = sub.add_parser("jobs", help="List jobs via GET /v1/jobs.")
@@ -595,7 +604,9 @@ def _cmd_query(args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, b
 
 def _cmd_job(args: argparse.Namespace, ctx: _Context) -> tuple[HttpResponse, bool]:
     body = _build_turn_body(args, ctx.workspace_root)
-    key = args.idempotency_key or idempotency_key_for(body)
+    key = args.idempotency_key or new_idempotency_key()
+    if not args.idempotency_key:
+        sys.stderr.write(f"Idempotency-Key: {key}\n")
     resp = request_json(
         ctx.base_url,
         "POST",

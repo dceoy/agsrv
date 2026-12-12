@@ -119,10 +119,11 @@ if ! command -v apparmor_parser >/dev/null 2>&1; then
 fi
 
 BWRAP_DIR="$(dirname -- "${BWRAP_DST}")"
+TARGET_GROUP="$(id -gn "${TARGET_USER}")"
 
 echo "==> [1/4] Installing dedicated bwrap binary at ${BWRAP_DST}"
-install -d -m 0755 -o root -g root "${BWRAP_DIR}"
-install -m 0755 -o root -g root "${BWRAP_SRC}" "${BWRAP_DST}"
+install -d -m 0750 -o root -g "${TARGET_GROUP}" "${BWRAP_DIR}"
+install -m 0750 -o root -g "${TARGET_GROUP}" "${BWRAP_SRC}" "${BWRAP_DST}"
 if [[ -L "${BWRAP_DST}" ]]; then
   echo "ERROR: ${BWRAP_DST} must be a regular file, not a symlink." >&2
   exit 1
@@ -133,7 +134,7 @@ install -m 0644 -o root -g root "${PROFILE_SRC}" "${PROFILE_DST}"
 apparmor_parser -r "${PROFILE_DST}"
 
 echo "==> [3/4] Verifying user-namespace confinement as ${TARGET_USER}"
-if ! ATTR_OUT="$(runuser -u "${TARGET_USER}" -- "${BWRAP_DST}" --unshare-user -- /bin/cat /proc/self/attr/current)"; then
+if ! ATTR_OUT="$(runuser -u "${TARGET_USER}" -- "${BWRAP_DST}" --unshare-user --ro-bind / / --proc /proc -- /bin/cat /proc/self/attr/current)"; then
   echo "ERROR: ${BWRAP_DST} --unshare-user failed as ${TARGET_USER}." >&2
   exit 1
 fi

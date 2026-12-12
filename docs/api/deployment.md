@@ -115,6 +115,13 @@ Claude runs use the fail-closed CLI Bash sandbox by default. Explicit
     --health-url http://127.0.0.1:8000/health
   ```
 
+  The installer copies `bwrap` to `/usr/local/libexec/agsrv-bwrap/bwrap`
+  with mode `0750` owned by `root:<service-user-group>`, so only the
+  service account can execute the unconfined, user-namespace-capable copy;
+  other local users keep the host's restrictive `bwrap-userns-restrict`
+  mediation. The trade-off is that only processes running as that user (or
+  in its group) can use the dedicated copy.
+
 Before deployment, run an acceptance probe with the default (sandboxed) run:
 
 1. Verify `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS` permits only required hosts.
