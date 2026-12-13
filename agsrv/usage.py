@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -19,6 +19,15 @@ _LINE = re.compile(r"^(.+?):\s*(\d{1,3})% used(?:\s*·\s*resets\s*(.*))?\s*$")
 _ZONE = re.compile(r"\s*\(([^()]*)\)\s*$")
 
 
+def _parse_reset(text: str, zone: tzinfo) -> datetime:
+    for fmt in ("%b %d, %I:%M%p %Y", "%b %d, %I%p %Y"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=zone)
+        except ValueError:
+            continue
+    raise ValueError(text)
+
+
 def _reset(value: str, now: datetime) -> str | None:
     zone_match = _ZONE.search(value)
     zone = UTC
@@ -28,9 +37,7 @@ def _reset(value: str, now: datetime) -> str | None:
         value = value[: zone_match.start()]
     local_now = now.astimezone(zone)
     try:
-        result = datetime.strptime(
-            f"{value.strip()} {local_now.year}", "%b %d, %I:%M%p %Y"
-        ).replace(tzinfo=zone)
+        result = _parse_reset(f"{value.strip()} {local_now.year}", zone)
         local_reset = result.replace(tzinfo=None)
         if result.astimezone(UTC) < now.astimezone(UTC) - timedelta(hours=12):
             local_reset = local_reset.replace(year=local_reset.year + 1)
