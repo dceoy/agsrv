@@ -179,6 +179,8 @@ def _skills_overlap_writable(
     candidates = [store]
     for entry in store.iterdir():
         resolved = entry.resolve()
+        if any(_overlaps(resolved, root) for root in writable):
+            return True
         candidates += [resolved, (resolved / "SKILL.md").resolve()]
     return any(
         _overlaps(candidate, root) for candidate in candidates for root in writable

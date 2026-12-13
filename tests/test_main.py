@@ -1504,6 +1504,34 @@ def test_skills_plugin_skips_unreadable_overlapping_store_without_listing(
     assert runner.options.plugins == []
 
 
+def test_skills_plugin_skips_circular_skill_file_in_writable_entry(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A circular SKILL.md in a writable entry is skipped without resolving it."""
+    skills = owner_skills(sbx)
+    linked = sbx.workspace / "linked-skill"
+    linked.mkdir()
+    (linked / "SKILL.md").symlink_to("SKILL.md")
+    (skills.resolve() / "linked").symlink_to(linked, target_is_directory=True)
+    circular_file = linked.resolve() / "SKILL.md"
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == circular_file:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
 def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> None:
     """A writable root inside the skill store also skips loading."""
     skills = owner_skills(sbx)
