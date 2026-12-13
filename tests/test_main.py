@@ -1532,6 +1532,79 @@ def test_skills_plugin_skips_circular_skill_file_in_writable_entry(
     assert runner.options.plugins == []
 
 
+def test_skills_plugin_skips_circular_skill_file_in_workspace(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A circular SKILL.md target in the workspace skips the plugin, not a 500."""
+    skills = owner_skills(sbx)
+    linked_file = sbx.workspace / "SKILL.md"
+    linked_file.symlink_to("SKILL.md")
+    review = skills.resolve() / "review"
+    review.mkdir()
+    (review / "SKILL.md").symlink_to(linked_file)
+    circular_file = review / "SKILL.md"
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == circular_file:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_circular_entry(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A circular store entry skips the plugin instead of leaking RuntimeError."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    circular_entry = store / "loop"
+    circular_entry.symlink_to("loop", target_is_directory=True)
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == circular_entry:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_circular_writable_root(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writable root that fails to resolve skips the plugin, not a 500."""
+    owner_skills(sbx)
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == sbx.workspace:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+
+
 def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> None:
     """A writable root inside the skill store also skips loading."""
     skills = owner_skills(sbx)

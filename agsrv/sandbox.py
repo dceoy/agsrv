@@ -165,23 +165,43 @@ def _overlaps(path: Path, root: Path) -> bool:
     return path.is_relative_to(root) or root.is_relative_to(path)
 
 
+def _resolve_or_none(path: Path) -> Path | None:
+    """Return ``path.resolve()``, or ``None`` on a symlink loop.
+
+    Python 3.11-3.12 raise ``RuntimeError`` on a loop even for a non-strict
+    resolve, unlike 3.13+.
+    """
+    try:
+        return path.resolve()
+    except RuntimeError:
+        return None
+
+
 def _skills_overlap_writable(
     skills: Path, home: Path, writable_roots: Iterable[Path]
 ) -> bool:
     """Return whether the resolved skill store or a skill in it is writable."""
-    store = skills.resolve()
-    writable = [
-        sandbox_cache_dir(home).resolve(),
-        *(root.resolve() for root in writable_roots),
+    store = _resolve_or_none(skills)
+    roots = [
+        _resolve_or_none(sandbox_cache_dir(home)),
+        *(_resolve_or_none(root) for root in writable_roots),
     ]
+    if store is None or any(root is None for root in roots):
+        return True
+    writable = [root for root in roots if root is not None]
     if any(_overlaps(store, root) for root in writable):
         return True
     candidates = [store]
     for entry in store.iterdir():
-        resolved = entry.resolve()
+        resolved = _resolve_or_none(entry)
+        if resolved is None:
+            return True
         if any(_overlaps(resolved, root) for root in writable):
             return True
-        candidates += [resolved, (resolved / "SKILL.md").resolve()]
+        skill_file = _resolve_or_none(resolved / "SKILL.md")
+        if skill_file is None:
+            return True
+        candidates += [resolved, skill_file]
     return any(
         _overlaps(candidate, root) for candidate in candidates for root in writable
     )
