@@ -167,6 +167,11 @@ resumable transcript, and host and project settings are not loaded
 the host's or the workspace's <code>.claude/settings.json</code> never enter a run. Auto
 memory is disabled (<code>CLAUDE_CODE_DISABLE_AUTO_MEMORY=1</code>), and MCP configuration
 is strict and isolated. Managed policy settings and <code>~/.claude.json</code> still load.
+Sandboxed runs can invoke the owner's skills in <code>~/.claude/skills</code> (as
+<code>user:&lt;name&gt;</code>) through a skills-only local plugin at
+<code>~/.cache/agsrv-skills/user</code>; no other user setting loads, and requests cannot
+add skills. A skill store or skill resolving into the workspace or the sandbox
+cache is skipped.
 What persists after a run is only what the agent itself writes — files in the
 workspace and ordinary CLI bookkeeping under <code>~/.claude</code>.</p>
 <h2 id="get-health"><code>GET /health</code><a class="headerlink" href="#get-health" title="Permanent link">&para;</a></h2>
