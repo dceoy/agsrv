@@ -1629,7 +1629,10 @@ def test_skills_plugin_skips_store_probe_failure(
                 raise PermissionError(msg)
             msg = "Symlink loop"
             raise RuntimeError(msg)
-        return real_is_dir(self, follow_symlinks=follow_symlinks)
+        if follow_symlinks:
+            return real_is_dir(self)
+        # Path.is_dir() only accepts follow_symlinks on Python 3.13+.
+        return not self.is_symlink() and real_is_dir(self)
 
     monkeypatch.setattr(Path, "is_dir", fail_is_dir)
     assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
