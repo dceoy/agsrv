@@ -1725,6 +1725,20 @@ def test_skills_plugin_skips_unresolvable_absent_writable_root(
     assert not (sbx.home / ".cache" / "agsrv-skills").exists()
 
 
+def test_skills_plugin_skips_multiple_writable_skill_files(sbx: SandboxEnv) -> None:
+    """Two writable SKILL.md files skip the plugin in any entry order."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    for name in ("review-a", "review-b"):
+        linked_file = sbx.workspace / f"{name}.md"
+        linked_file.write_text("---\nname: review\n---\n")
+        entry = store / name
+        entry.mkdir()
+        (entry / "SKILL.md").symlink_to(linked_file)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
 def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> None:
     """A writable root inside the skill store also skips loading."""
     skills = owner_skills(sbx)
