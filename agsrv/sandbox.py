@@ -166,14 +166,15 @@ def _overlaps(path: Path, root: Path) -> bool:
 
 
 def _resolve_or_none(path: Path) -> Path | None:
-    """Return ``path.resolve()``, or ``None`` on a symlink loop.
+    """Return ``path.resolve()``, or ``None`` if it cannot be resolved.
 
     Python 3.11-3.12 raise ``RuntimeError`` on a loop even for a non-strict
-    resolve, unlike 3.13+.
+    resolve, unlike 3.13+. Resolution can also raise ``OSError`` (denied
+    search permission, a vanishing path, a loop) on any version.
     """
     try:
         return path.resolve()
-    except RuntimeError:
+    except (OSError, RuntimeError):
         return None
 
 
@@ -241,22 +242,29 @@ def prepare_skills_plugin(
             that later runs load, so the plugin is skipped.
 
     Returns:
-        Plugin config, or ``None`` if the owner has no skills directory or
-        loading it would expose writable skills.
+        Plugin config, or ``None`` if the owner has no skills directory, it
+        cannot be inspected, or loading it would expose writable skills.
 
     Raises:
         SandboxSetupError: If the plugin root is unsafe or has other content.
     """
     skills = home / ".claude" / "skills"
-    if not skills.is_dir():
+    try:
+        # The probe can raise PermissionError on Python 3.12 (unlike 3.13+),
+        # and detection can fail the same way at every path a sandboxed run
+        # or a damaged owner layout controls. Skills are optional, so any
+        # detection failure skips the plugin instead of failing the query.
+        if not skills.is_dir():
+            return None
+        if _skills_overlap_writable(skills, home, writable_roots):
+            return None
+    except (OSError, RuntimeError):
         return None
     root = home / ".cache" / "agsrv-skills" / "user"
     link = root / "skills"
     try:
-        if _skills_overlap_writable(skills, home, writable_roots):
-            return None
         expected = _skills_link_ok(root, link, skills)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         msg = "skills plugin unavailable: plugin directory setup failed"
         raise SandboxSetupError(msg) from exc
     if not expected:

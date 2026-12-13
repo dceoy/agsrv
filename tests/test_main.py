@@ -1612,6 +1612,168 @@ def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> 
     assert prepare_skills_plugin(sbx.home, writable_roots=(store / "pr-loop",)) is None
 
 
+@pytest.mark.parametrize("error", ["permission", "loop"])
+def test_skills_plugin_skips_store_probe_failure(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    """A store probe raising as on Python 3.12 skips the plugin, not a 500."""
+    skills = owner_skills(sbx)
+    client, runner = sbx_client(sbx)
+    real_is_dir = Path.is_dir
+
+    def fail_is_dir(self: Path, *, follow_symlinks: bool = True) -> bool:
+        """Raise on the skill store, as a denied or looping stat would."""
+        if self == skills:
+            if error == "permission":
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            msg = "Symlink loop"
+            raise RuntimeError(msg)
+        return real_is_dir(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "is_dir", fail_is_dir)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["store", "entry", "skill-file", "writable-root", "cache-root"],
+)
+def test_skills_plugin_skips_resolve_oserror(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """An ``OSError`` from any skill-path resolve skips the plugin."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    targets = {
+        "store": skills,
+        "entry": store / "pr-loop",
+        "skill-file": store / "pr-loop" / "SKILL.md",
+        "writable-root": sbx.workspace,
+        "cache-root": sandbox_cache_dir(sbx.home),
+    }
+    client, runner = sbx_client(sbx)
+    real_resolve = Path.resolve
+
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise a permission error when resolving the chosen path."""
+        if self == targets[target]:
+            msg = "Permission denied"
+            raise PermissionError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    if target == "writable-root":
+        return  # resolving the workspace also fails request cwd resolution
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_unreadable_store(sbx: SandboxEnv) -> None:
+    """A really unreadable skill store skips the plugin, not a 503 or 500."""
+    if os.geteuid() == 0:
+        pytest.skip("chmod restrictions do not apply to root")
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    client, runner = sbx_client(sbx)
+    store.chmod(0o000)
+    try:
+        assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+        response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+        assert response.status_code == 200
+        assert runner.options is not None
+        assert runner.options.plugins == []
+    finally:
+        store.chmod(0o700)
+
+
+@pytest.mark.parametrize("site", ["iterdir", "readlink"])
+def test_skills_plugin_layout_listing_oserror_is_setup_error(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """An ``OSError`` verifying the plugin root stays a 503-class error."""
+    owner_skills(sbx)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    link = root_dir / "skills"
+    assert prepare_skills_plugin(sbx.home) == {
+        "type": "local",
+        "path": str(root_dir),
+    }
+    if site == "iterdir":
+        real_iterdir = Path.iterdir
+
+        def fail_iterdir(self: Path) -> Iterator[Path]:
+            """Raise a permission error when listing the plugin root."""
+            if self == root_dir:
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            return real_iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", fail_iterdir)
+    else:
+        real_readlink = Path.readlink
+
+        def fail_readlink(self: Path) -> Path:
+            """Raise a vanishing-link race when reading the plugin link."""
+            if self == link:
+                msg = "No such file or directory"
+                raise FileNotFoundError(msg)
+            return real_readlink(self)
+
+        monkeypatch.setattr(Path, "readlink", fail_readlink)
+    with pytest.raises(SandboxSetupError, match="skills plugin unavailable"):
+        prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,))
+
+
+@pytest.mark.parametrize("site", ["symlink-to", "mkdir"])
+def test_skills_plugin_layout_creation_oserror_is_setup_error(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """An ``OSError`` creating the plugin root stays a 503-class error."""
+    owner_skills(sbx)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    link = root_dir / "skills"
+    if site == "symlink-to":
+        real_symlink_to = Path.symlink_to
+
+        def fail_symlink_to(
+            self: Path, target: str | Path, *, target_is_directory: bool = False
+        ) -> None:
+            """Raise a permission error when creating the plugin link."""
+            if self == link:
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+        monkeypatch.setattr(Path, "symlink_to", fail_symlink_to)
+    else:
+        real_mkdir = Path.mkdir
+
+        def fail_mkdir(
+            self: Path,
+            mode: int = 0o777,
+            parents: bool = False,
+            *,
+            exist_ok: bool = False,
+        ) -> None:
+            """Raise a permission error when creating the plugin root."""
+            if self in {root_dir, root_dir.parent}:
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    with pytest.raises(SandboxSetupError, match="skills plugin unavailable"):
+        prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,))
+
+
 def test_sandbox_explicit_opt_out(sbx: SandboxEnv) -> None:
     """Verify explicit sandbox=false does not configure sandbox options."""
     owner_skills(sbx)
