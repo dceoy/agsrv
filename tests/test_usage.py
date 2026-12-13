@@ -48,6 +48,33 @@ def test_parse_sample() -> None:
     }
 
 
+def test_parse_minute_less_resets() -> None:
+    """Parse resets exactly on the hour, which Claude prints without minutes."""
+    now = datetime(2026, 12, 13, 11, 25, tzinfo=UTC)
+    result = parse_usage(
+        "Current session: 61% used · resets Dec 13, 11pm (Asia/Tokyo)\n"
+        "Current week (all models): 2% used · resets Dec 20, 8pm (Asia/Tokyo)\n"
+        "Current week (Opus): 4% used · resets Dec 14, 12am (Asia/Tokyo)\n"
+        "Current week (Sonnet): 5% used · resets Dec 15, 12pm (Asia/Tokyo)",
+        now,
+    )
+    assert result["five_hour"] == {
+        "used_percent": 61,
+        "resets_at": "2026-12-13T23:00:00+09:00",
+    }
+    assert result["seven_day"] == {
+        "used_percent": 2,
+        "resets_at": "2026-12-20T20:00:00+09:00",
+    }
+    assert result["seven_day_opus"]["resets_at"] == "2026-12-14T00:00:00+09:00"
+    assert result["seven_day_sonnet"]["resets_at"] == "2026-12-15T12:00:00+09:00"
+    # The minute form still parses.
+    minute_form = parse_usage(
+        "Current session: 61% used · resets Dec 13, 11:39pm (Asia/Tokyo)", now
+    )
+    assert minute_form["five_hour"]["resets_at"] == "2026-12-13T23:39:00+09:00"
+
+
 def test_parse_variants() -> None:
     """Handle model windows, unknown zones, absent zones and bad times."""
     result = parse_usage(
