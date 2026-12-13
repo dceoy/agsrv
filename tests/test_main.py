@@ -1474,6 +1474,67 @@ def test_skills_plugin_skips_writable_store(sbx: SandboxEnv, placement: str) -> 
     assert runner.options.plugins == []
 
 
+@pytest.mark.parametrize("placement", ["store", "entry", "skill-file"])
+def test_skills_plugin_skips_writable_intermediate_symlink(
+    sbx: SandboxEnv, placement: str
+) -> None:
+    """A writable intermediate symlink cannot redirect skills to outside docs."""
+    doc = sbx.home / "outside.md"
+    doc.write_text("---\nname: review\n---\n")
+    if placement == "skill-file":
+        skills = owner_skills(sbx)
+        review = skills.resolve() / "review"
+        review.mkdir()
+        link = sbx.workspace / "SKILL.md"
+        link.symlink_to(doc)
+        (review / "SKILL.md").symlink_to(link)
+    elif placement == "entry":
+        skills = owner_skills(sbx)
+        outside = sbx.home / "outside-skill"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("---\nname: linked\n---\n")
+        link = sbx.workspace / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        (skills.resolve() / "linked").symlink_to(link, target_is_directory=True)
+    else:
+        outside = sbx.home / "outside-store" / "pr-loop"
+        outside.mkdir(parents=True)
+        (outside / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+        link = sbx.workspace / "store-link"
+        link.symlink_to(outside.parent, target_is_directory=True)
+        skills = sbx.home / ".claude" / "skills"
+        skills.parent.mkdir(parents=True)
+        skills.symlink_to(link, target_is_directory=True)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def test_skills_plugin_skips_mode_000_skill_directory(sbx: SandboxEnv) -> None:
+    """A search-denied skill directory skips the plugin instead of loading it."""
+    if os.geteuid() == 0:
+        pytest.skip("chmod restrictions do not apply to root")
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    store.chmod(0o700)
+    entry = store / "pr-loop"
+    entry.chmod(0o000)
+    try:
+        assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    finally:
+        entry.chmod(0o700)
+
+
+def test_skills_plugin_allows_entry_without_skill_file(sbx: SandboxEnv) -> None:
+    """An entry with no SKILL.md is absent, not a detection failure."""
+    skills = owner_skills(sbx)
+    (skills.resolve() / "auxiliary").mkdir()
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) == {
+        "type": "local",
+        "path": str(root_dir),
+    }
+
+
 def test_skills_plugin_skips_unreadable_overlapping_store_without_listing(
     sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
