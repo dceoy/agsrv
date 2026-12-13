@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any
 import claude_agent_sdk
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from claude_agent_sdk import SdkPluginConfig
+
     from agsrv.config import Settings
 
 SANDBOX_DENIED_ENV_VARS = (
@@ -141,14 +145,204 @@ def prepare_sandbox_cache(home: Path) -> Path:
     """
     cache = sandbox_cache_dir(home)
     try:
-        _ensure_dir(cache.parent)
-        _check_parent_not_writable(cache.parent)
-        _ensure_dir(cache)
-        _tighten(cache)
+        _private_dir(cache)
     except OSError as exc:
         msg = "sandbox unavailable: cache directory setup failed"
         raise SandboxSetupError(msg) from exc
     return cache
+
+
+def _private_dir(path: Path) -> None:
+    """Create or verify an owned 0o700 ``path`` under an owned, safe parent."""
+    _ensure_dir(path.parent)
+    _check_parent_not_writable(path.parent)
+    _ensure_dir(path)
+    _tighten(path)
+
+
+def _overlaps(path: Path, root: Path) -> bool:
+    """Return whether either path contains the other."""
+    return path.is_relative_to(root) or root.is_relative_to(path)
+
+
+def _resolve_or_none(path: Path) -> Path | None:
+    """Return ``path.resolve()``, or ``None`` if it cannot be resolved.
+
+    Python 3.11-3.12 raise ``RuntimeError`` on a loop even for a non-strict
+    resolve, unlike 3.13+. Resolution can also raise ``OSError`` (denied
+    search permission, a vanishing path, a loop) on any version.
+    """
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _resolve_strict_or_absent(path: Path) -> Path | None:
+    """Return ``path.resolve(strict=True)``, or ``None`` if genuinely absent.
+
+    A missing target (including a dangling link or a non-directory entry)
+    returns ``None``; search-permission denials and loops propagate so the
+    caller fails closed instead of trusting a partially resolved path.
+    """
+    try:
+        return path.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _resolve_root(path: Path) -> Path | None:
+    """Strictly resolve a writable root, falling back when it does not exist.
+
+    Returns:
+        The resolved root, its non-strict resolution if absent, or ``None``
+        on a denial or loop.
+    """
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        return _resolve_or_none(path)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _symlink_hops(path: Path) -> list[Path] | None:
+    """Return every path visited following symlinks one hop at a time.
+
+    The earliest symlink prefix is substituted and scanning restarts, so
+    each link's own location is yielded before it is followed. Returns
+    ``None`` on a symlink loop.
+    """
+    current = path if path.is_absolute() else Path.cwd() / path
+    hops: list[Path] = []
+    for _ in range(40):
+        prefix = Path(current.anchor)
+        link: Path | None = None
+        for part in current.parts[1:]:
+            prefix /= part
+            if prefix.is_symlink():
+                link = prefix
+                break
+        if link is None:
+            hops.append(Path(os.path.normpath(current)))
+            return hops
+        hops.append(Path(os.path.normpath(link)))
+        target = link.readlink()
+        if not target.is_absolute():
+            target = link.parent / target
+        remainder = current.relative_to(link)
+        current = target if remainder == Path() else target / remainder
+    return None
+
+
+def _chain_overlaps_writable(path: Path, writable: list[Path]) -> bool:
+    """Return whether any symlink hop on ``path`` lies in a writable root."""
+    hops = _symlink_hops(path)
+    if hops is None:
+        return True
+    return any(_overlaps(hop, root) for hop in hops for root in writable)
+
+
+def _skills_overlap_writable(
+    skills: Path, home: Path, writable_roots: Iterable[Path]
+) -> bool:
+    """Return whether the resolved skill store or a skill in it is writable."""
+    store = _resolve_strict_or_absent(skills)
+    roots = [
+        _resolve_root(sandbox_cache_dir(home)),
+        *(_resolve_root(root) for root in writable_roots),
+    ]
+    if store is None or any(root is None for root in roots):
+        return True
+    writable = [root for root in roots if root is not None]
+    overlaps = any(_overlaps(store, root) for root in writable) or (
+        _chain_overlaps_writable(skills, writable)
+    )
+    entries: Iterable[Path] = () if overlaps else store.iterdir()
+    for entry in entries:
+        if overlaps:
+            break
+        resolved = _resolve_strict_or_absent(entry)
+        if resolved is not None and any(_overlaps(resolved, root) for root in writable):
+            overlaps = True
+            break
+        if _chain_overlaps_writable(entry, writable):
+            overlaps = True
+            break
+        skill_file_path = entry / "SKILL.md"
+        skill_file = _resolve_strict_or_absent(skill_file_path)
+        if skill_file is not None and (
+            any(_overlaps(skill_file, root) for root in writable)
+            or _chain_overlaps_writable(skill_file_path, writable)
+        ):
+            overlaps = True
+    return overlaps
+
+
+def _skills_link_ok(root: Path, link: Path, skills: Path) -> bool:
+    """Create the plugin ``skills`` symlink and verify the root has nothing else.
+
+    Returns:
+        Whether the root holds exactly the expected symlink.
+    """
+    _private_dir(root.parent)
+    _private_dir(root)
+    with suppress(FileExistsError):
+        link.symlink_to(skills)
+    return list(root.iterdir()) == [link] and link.readlink() == skills
+
+
+def prepare_skills_plugin(
+    home: Path, writable_roots: Iterable[Path] = ()
+) -> SdkPluginConfig | None:
+    """Expose the owner's ``~/.claude/skills`` as a skills-only local plugin.
+
+    The CLI reads ``~/.claude/skills`` only through the ``user`` setting
+    source, which would also load hooks, plugins, permission rules, env and
+    model from ``~/.claude/settings.json``. A plugin root holding nothing but a
+    ``skills`` symlink loads the skills alone, as ``user:<name>``. The root
+    sits outside every sandbox-writable path, so a run cannot plant hooks or
+    other plugin components in it.
+
+    Args:
+        home: Absolute home directory of the server user.
+        writable_roots: Additional sandbox-writable roots (the workspace
+            root); the sandbox cache always counts as writable. If the
+            resolved skill store, any skill in it, or any skill's resolved
+            ``SKILL.md`` overlaps a writable root, or any symlink hop on those
+            paths lies in a writable root, a run could rewrite skills that
+            later runs load, so the plugin is skipped.
+
+    Returns:
+        Plugin config, or ``None`` if the owner has no skills directory, it
+        cannot be inspected, or loading it would expose writable skills.
+
+    Raises:
+        SandboxSetupError: If the plugin root is unsafe or has other content.
+    """
+    skills = home / ".claude" / "skills"
+    try:
+        # The probe can raise PermissionError on Python 3.12 (unlike 3.13+),
+        # and detection can fail the same way at every path a sandboxed run
+        # or a damaged owner layout controls. Skills are optional, so any
+        # detection failure skips the plugin instead of failing the query.
+        if not skills.is_dir():
+            return None
+        if _skills_overlap_writable(skills, home, writable_roots):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    root = home / ".cache" / "agsrv-skills" / "user"
+    link = root / "skills"
+    try:
+        expected = _skills_link_ok(root, link, skills)
+    except (OSError, RuntimeError) as exc:
+        msg = "skills plugin unavailable: plugin directory setup failed"
+        raise SandboxSetupError(msg) from exc
+    if not expected:
+        msg = "skills plugin unavailable: plugin directory has unexpected content"
+        raise SandboxSetupError(msg)
+    return {"type": "local", "path": str(root)}
 
 
 def sandbox_cache_dir(home: Path) -> Path:

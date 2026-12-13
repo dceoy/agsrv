@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -10,11 +11,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agsrv import tmpguard
+from agsrv import sandbox, tmpguard
 from agsrv.config import Settings
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
+
+    from claude_agent_sdk import SdkPluginConfig
 
 
 def vfs(free: int) -> os.statvfs_result:
@@ -67,6 +70,24 @@ def staging(
         original(self, *args, **kwargs)
 
     monkeypatch.setattr(Settings, "__init__", init)
+
+
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
+def ignore_real_owner_skills(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep sandboxed runs in tests independent of the host's ``~/.claude/skills``.
+
+    Tests that do not isolate ``HOME`` would otherwise build a skills plugin
+    under the developer's real ``~/.cache``.
+    """
+    real_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    prepare = sandbox.prepare_skills_plugin
+
+    def prepare_unless_real(
+        home: Path, writable_roots: Iterable[Path] = ()
+    ) -> SdkPluginConfig | None:
+        return None if home == real_home else prepare(home, writable_roots)
+
+    monkeypatch.setattr("agsrv.claude.prepare_skills_plugin", prepare_unless_real)
 
 
 @pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]

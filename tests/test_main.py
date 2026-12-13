@@ -48,6 +48,7 @@ from agsrv.sandbox import (
     build_sandbox_settings,
     bundled_cli_path,
     prepare_sandbox_cache,
+    prepare_skills_plugin,
     sandbox_cache_dir,
     sandbox_env,
     service_home,
@@ -1366,10 +1367,553 @@ def test_sandbox_default_enabled(
     cache = sandbox_cache_dir(sbx.home)
     assert cache.is_dir()
     assert cache.stat().st_mode & 0o777 == 0o700
+    assert runner.options.plugins == []
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def owner_skills(sbx: SandboxEnv) -> Path:
+    """Install owner skills the way the host does: ``~/.claude/skills`` symlink.
+
+    Returns:
+        The ``~/.claude/skills`` path.
+    """
+    store = sbx.home / ".agents" / "skills" / "pr-loop"
+    store.mkdir(parents=True)
+    (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+    skills = sbx.home / ".claude" / "skills"
+    skills.parent.mkdir()
+    skills.symlink_to(store.parent)
+    return skills
+
+
+def test_sandbox_loads_owner_skills_plugin(sbx: SandboxEnv) -> None:
+    """Owner skills load as a skills-only plugin; user settings stay off."""
+    skills = owner_skills(sbx)
+    settings = make_settings(sbx.workspace)
+    client, runner = client_for(settings)
+    for _ in range(2):  # idempotent across runs
+        response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+        assert response.status_code == 200
+        options = runner.options
+        assert options is not None
+        root = sbx.home / ".cache" / "agsrv-skills" / "user"
+        assert options.plugins == [{"type": "local", "path": str(root)}]
+        assert options.setting_sources == []
+        assert options.skills is None
+        assert options.allowed_tools == list(settings.claude_allowed_tools)
+        assert options.strict_mcp_config is True
+        assert options.settings is None
+        assert options.sandbox == build_sandbox_settings(settings, sbx.home)
+        assert list(root.iterdir()) == [root / "skills"]
+        assert (root / "skills").readlink() == skills
+        assert (root / "skills" / "pr-loop" / "SKILL.md").is_file()
+        for path in (root, root.parent):
+            assert path.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("tamper", ["extra", "retarget", "not_link"])
+def test_skills_plugin_rejects_tampering(sbx: SandboxEnv, tamper: str) -> None:
+    """A plugin root with anything but the expected symlink fails closed."""
+    skills = owner_skills(sbx)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    assert prepare_skills_plugin(sbx.home) == {"type": "local", "path": str(root_dir)}
+    link = root_dir / "skills"
+    if tamper == "extra":
+        (root_dir / "hooks").mkdir()
+    else:
+        link.unlink()
+        if tamper == "retarget":
+            link.symlink_to(skills.parent)
+        else:
+            link.mkdir()
+    with pytest.raises(SandboxSetupError, match="skills plugin unavailable"):
+        prepare_skills_plugin(sbx.home)
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 503
+    assert runner.stream_calls == 0
+
+
+@pytest.mark.parametrize(
+    "placement",
+    ["workspace-store", "workspace-entry", "workspace-skill-file", "cache"],
+)
+def test_skills_plugin_skips_writable_store(sbx: SandboxEnv, placement: str) -> None:
+    """Skills backed by a writable path are not loaded as a plugin."""
+    if placement == "workspace-entry":
+        skills = owner_skills(sbx)
+        linked = sbx.workspace / "linked-skill"
+        linked.mkdir()
+        (linked / "SKILL.md").write_text("---\nname: linked\n---\n")
+        (skills.resolve() / "linked").symlink_to(linked, target_is_directory=True)
+    elif placement == "workspace-skill-file":
+        skills = owner_skills(sbx)
+        linked_file = sbx.workspace / "SKILL.md"
+        linked_file.write_text("---\nname: review\n---\n")
+        review = skills.resolve() / "review"
+        review.mkdir()
+        (review / "SKILL.md").symlink_to(linked_file)
+    else:
+        base = (
+            sbx.workspace / "skills-store"
+            if placement == "workspace-store"
+            else sandbox_cache_dir(sbx.home) / "store"
+        )
+        store = base / "pr-loop"
+        store.mkdir(parents=True)
+        (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+        skills = sbx.home / ".claude" / "skills"
+        skills.parent.mkdir(parents=True)
+        skills.symlink_to(base, target_is_directory=True)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+@pytest.mark.parametrize("placement", ["store", "entry", "skill-file"])
+def test_skills_plugin_skips_writable_intermediate_symlink(
+    sbx: SandboxEnv, placement: str
+) -> None:
+    """A writable intermediate symlink cannot redirect skills to outside docs."""
+    doc = sbx.home / "outside.md"
+    doc.write_text("---\nname: review\n---\n")
+    if placement == "skill-file":
+        skills = owner_skills(sbx)
+        review = skills.resolve() / "review"
+        review.mkdir()
+        link = sbx.workspace / "SKILL.md"
+        link.symlink_to(doc)
+        (review / "SKILL.md").symlink_to(link)
+    elif placement == "entry":
+        skills = owner_skills(sbx)
+        outside = sbx.home / "outside-skill"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("---\nname: linked\n---\n")
+        link = sbx.workspace / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        (skills.resolve() / "linked").symlink_to(link, target_is_directory=True)
+    else:
+        outside = sbx.home / "outside-store" / "pr-loop"
+        outside.mkdir(parents=True)
+        (outside / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+        link = sbx.workspace / "store-link"
+        link.symlink_to(outside.parent, target_is_directory=True)
+        skills = sbx.home / ".claude" / "skills"
+        skills.parent.mkdir(parents=True)
+        skills.symlink_to(link, target_is_directory=True)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def test_skills_plugin_skips_mode_000_skill_directory(sbx: SandboxEnv) -> None:
+    """A search-denied skill directory skips the plugin instead of loading it."""
+    if os.geteuid() == 0:
+        pytest.skip("chmod restrictions do not apply to root")
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    store.chmod(0o700)
+    entry = store / "pr-loop"
+    entry.chmod(0o000)
+    try:
+        assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    finally:
+        entry.chmod(0o700)
+
+
+def test_skills_plugin_allows_entry_without_skill_file(sbx: SandboxEnv) -> None:
+    """An entry with no SKILL.md is absent, not a detection failure."""
+    skills = owner_skills(sbx)
+    (skills.resolve() / "auxiliary").mkdir()
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) == {
+        "type": "local",
+        "path": str(root_dir),
+    }
+
+
+def test_skills_plugin_skips_unreadable_overlapping_store_without_listing(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An overlapping store is skipped without listing it, so it cannot fail closed."""
+    base = sbx.workspace / "skills-store"
+    store = base / "pr-loop"
+    store.mkdir(parents=True)
+    (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+    skills = sbx.home / ".claude" / "skills"
+    skills.parent.mkdir(parents=True)
+    skills.symlink_to(base, target_is_directory=True)
+    resolved_store = skills.resolve()
+    real_iterdir = Path.iterdir
+
+    def fail_iterdir(self: Path) -> Iterator[Path]:
+        """Fail listing the overlapping store, as an unreadable directory would."""
+        if self == resolved_store:
+            msg = "Permission denied"
+            raise PermissionError(msg)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fail_iterdir)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_circular_skill_file_in_writable_entry(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A circular SKILL.md in a writable entry is skipped without resolving it."""
+    skills = owner_skills(sbx)
+    linked = sbx.workspace / "linked-skill"
+    linked.mkdir()
+    (linked / "SKILL.md").symlink_to("SKILL.md")
+    (skills.resolve() / "linked").symlink_to(linked, target_is_directory=True)
+    circular_file = linked.resolve() / "SKILL.md"
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == circular_file:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_circular_skill_file_in_workspace(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A circular SKILL.md target in the workspace skips the plugin, not a 500."""
+    skills = owner_skills(sbx)
+    linked_file = sbx.workspace / "SKILL.md"
+    linked_file.symlink_to("SKILL.md")
+    review = skills.resolve() / "review"
+    review.mkdir()
+    (review / "SKILL.md").symlink_to(linked_file)
+    circular_file = review / "SKILL.md"
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == circular_file:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_circular_entry(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A circular store entry skips the plugin instead of leaking RuntimeError."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    circular_entry = store / "loop"
+    circular_entry.symlink_to("loop", target_is_directory=True)
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == circular_entry:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    client, runner = sbx_client(sbx)
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_circular_writable_root(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writable root that fails to resolve skips the plugin, not a 500."""
+    owner_skills(sbx)
+    real_resolve = Path.resolve
+
+    def fail_circular_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as Python 3.11-3.12 do when resolving a circular symlink."""
+        if self == sbx.workspace:
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_circular_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+
+
+def test_skills_plugin_allows_relative_store_symlink(sbx: SandboxEnv) -> None:
+    """A relative store symlink to a non-writable store still loads skills."""
+    store = sbx.home / ".agents" / "skills" / "pr-loop"
+    store.mkdir(parents=True)
+    (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+    skills = sbx.home / ".claude" / "skills"
+    skills.parent.mkdir()
+    skills.symlink_to("../.agents/skills", target_is_directory=True)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) == {
+        "type": "local",
+        "path": str(root_dir),
+    }
+
+
+def test_skills_plugin_skips_looping_entry_symlink_chain(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A looping entry symlink chain skips the plugin even if resolve succeeds."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    circular_entry = store / "loop"
+    circular_entry.symlink_to("loop", target_is_directory=True)
+    real_resolve = Path.resolve
+
+    def resolve_loop_entry(self: Path, strict: bool = False) -> Path:
+        """Return the looping entry as-is, as a lenient resolve might."""
+        if self == circular_entry:
+            return self
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_loop_entry)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def test_skills_plugin_skips_unresolvable_absent_writable_root(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An absent writable root whose non-strict resolve loops skips the plugin."""
+    owner_skills(sbx)
+    absent_root = sbx.workspace / "missing"
+    real_resolve = Path.resolve
+
+    def fail_absent_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as an absent path under a loop would on Python 3.11-3.12."""
+        if self == absent_root:
+            if strict:
+                msg = f"No such file or directory: {self!r}"
+                raise FileNotFoundError(msg)
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_absent_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(absent_root,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def test_skills_plugin_skips_multiple_writable_skill_files(sbx: SandboxEnv) -> None:
+    """Two writable SKILL.md files skip the plugin in any entry order."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    for name in ("review-a", "review-b"):
+        linked_file = sbx.workspace / f"{name}.md"
+        linked_file.write_text("---\nname: review\n---\n")
+        entry = store / name
+        entry.mkdir()
+        (entry / "SKILL.md").symlink_to(linked_file)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> None:
+    """A writable root inside the skill store also skips loading."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    assert prepare_skills_plugin(sbx.home, writable_roots=(store / "pr-loop",)) is None
+
+
+@pytest.mark.parametrize("error", ["permission", "loop"])
+def test_skills_plugin_skips_store_probe_failure(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    """A store probe raising as on Python 3.12 skips the plugin, not a 500."""
+    skills = owner_skills(sbx)
+    client, runner = sbx_client(sbx)
+    real_is_dir = Path.is_dir
+
+    def fail_is_dir(self: Path, *, follow_symlinks: bool = True) -> bool:
+        """Raise on the skill store, as a denied or looping stat would."""
+        if self == skills:
+            if error == "permission":
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            msg = "Symlink loop"
+            raise RuntimeError(msg)
+        if follow_symlinks:
+            return real_is_dir(self)
+        # Path.is_dir() only accepts follow_symlinks on Python 3.13+.
+        return not self.is_symlink() and real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fail_is_dir)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["store", "entry", "skill-file", "writable-root", "cache-root"],
+)
+def test_skills_plugin_skips_resolve_oserror(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """An ``OSError`` from any skill-path resolve skips the plugin."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    targets = {
+        "store": skills,
+        "entry": store / "pr-loop",
+        "skill-file": store / "pr-loop" / "SKILL.md",
+        "writable-root": sbx.workspace,
+        "cache-root": sandbox_cache_dir(sbx.home),
+    }
+    client, runner = sbx_client(sbx)
+    real_resolve = Path.resolve
+
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise a permission error when resolving the chosen path."""
+        if self == targets[target]:
+            msg = "Permission denied"
+            raise PermissionError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    if target == "writable-root":
+        return  # resolving the workspace also fails request cwd resolution
+    response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert runner.options is not None
+    assert runner.options.plugins == []
+
+
+def test_skills_plugin_skips_unreadable_store(sbx: SandboxEnv) -> None:
+    """A really unreadable skill store skips the plugin, not a 503 or 500."""
+    if os.geteuid() == 0:
+        pytest.skip("chmod restrictions do not apply to root")
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    client, runner = sbx_client(sbx)
+    store.chmod(0o000)
+    try:
+        assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+        response = client.post("/v1/query", json=SANDBOX_BODY, headers=AUTH)
+        assert response.status_code == 200
+        assert runner.options is not None
+        assert runner.options.plugins == []
+    finally:
+        store.chmod(0o700)
+
+
+@pytest.mark.parametrize("site", ["iterdir", "readlink"])
+def test_skills_plugin_layout_listing_oserror_is_setup_error(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """An ``OSError`` verifying the plugin root stays a 503-class error."""
+    owner_skills(sbx)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    link = root_dir / "skills"
+    assert prepare_skills_plugin(sbx.home) == {
+        "type": "local",
+        "path": str(root_dir),
+    }
+    if site == "iterdir":
+        real_iterdir = Path.iterdir
+
+        def fail_iterdir(self: Path) -> Iterator[Path]:
+            """Raise a permission error when listing the plugin root."""
+            if self == root_dir:
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            return real_iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", fail_iterdir)
+    else:
+        real_readlink = Path.readlink
+
+        def fail_readlink(self: Path) -> Path:
+            """Raise a vanishing-link race when reading the plugin link."""
+            if self == link:
+                msg = "No such file or directory"
+                raise FileNotFoundError(msg)
+            return real_readlink(self)
+
+        monkeypatch.setattr(Path, "readlink", fail_readlink)
+    with pytest.raises(SandboxSetupError, match="skills plugin unavailable"):
+        prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,))
+
+
+@pytest.mark.parametrize("site", ["symlink-to", "mkdir"])
+def test_skills_plugin_layout_creation_oserror_is_setup_error(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """An ``OSError`` creating the plugin root stays a 503-class error."""
+    owner_skills(sbx)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    link = root_dir / "skills"
+    if site == "symlink-to":
+        real_symlink_to = Path.symlink_to
+
+        def fail_symlink_to(
+            self: Path, target: str | Path, *, target_is_directory: bool = False
+        ) -> None:
+            """Raise a permission error when creating the plugin link."""
+            if self == link:
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            real_symlink_to(self, target, target_is_directory=target_is_directory)
+
+        monkeypatch.setattr(Path, "symlink_to", fail_symlink_to)
+    else:
+        real_mkdir = Path.mkdir
+
+        def fail_mkdir(
+            self: Path,
+            mode: int = 0o777,
+            parents: bool = False,
+            *,
+            exist_ok: bool = False,
+        ) -> None:
+            """Raise a permission error when creating the plugin root."""
+            if self in {root_dir, root_dir.parent}:
+                msg = "Permission denied"
+                raise PermissionError(msg)
+            real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    with pytest.raises(SandboxSetupError, match="skills plugin unavailable"):
+        prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,))
 
 
 def test_sandbox_explicit_opt_out(sbx: SandboxEnv) -> None:
     """Verify explicit sandbox=false does not configure sandbox options."""
+    owner_skills(sbx)
     client, runner = sbx_client(sbx)
     response = client.post(
         "/v1/query",
@@ -1381,6 +1925,8 @@ def test_sandbox_explicit_opt_out(sbx: SandboxEnv) -> None:
     assert runner.options.sandbox is None
     assert runner.options.cli_path is None
     assert "XDG_CACHE_HOME" not in runner.options.env
+    assert runner.options.plugins == []
+    assert not (sbx.home / ".cache").exists()
 
 
 @pytest.mark.parametrize("path", ["/v1/query"])
