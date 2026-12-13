@@ -1666,6 +1666,65 @@ def test_skills_plugin_skips_circular_writable_root(
     assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
 
 
+def test_skills_plugin_allows_relative_store_symlink(sbx: SandboxEnv) -> None:
+    """A relative store symlink to a non-writable store still loads skills."""
+    store = sbx.home / ".agents" / "skills" / "pr-loop"
+    store.mkdir(parents=True)
+    (store / "SKILL.md").write_text("---\nname: pr-loop\n---\n")
+    skills = sbx.home / ".claude" / "skills"
+    skills.parent.mkdir()
+    skills.symlink_to("../.agents/skills", target_is_directory=True)
+    root_dir = sbx.home / ".cache" / "agsrv-skills" / "user"
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) == {
+        "type": "local",
+        "path": str(root_dir),
+    }
+
+
+def test_skills_plugin_skips_looping_entry_symlink_chain(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A looping entry symlink chain skips the plugin even if resolve succeeds."""
+    skills = owner_skills(sbx)
+    store = skills.resolve()
+    circular_entry = store / "loop"
+    circular_entry.symlink_to("loop", target_is_directory=True)
+    real_resolve = Path.resolve
+
+    def resolve_loop_entry(self: Path, strict: bool = False) -> Path:
+        """Return the looping entry as-is, as a lenient resolve might."""
+        if self == circular_entry:
+            return self
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_loop_entry)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(sbx.workspace,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
+def test_skills_plugin_skips_unresolvable_absent_writable_root(
+    sbx: SandboxEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An absent writable root whose non-strict resolve loops skips the plugin."""
+    owner_skills(sbx)
+    absent_root = sbx.workspace / "missing"
+    real_resolve = Path.resolve
+
+    def fail_absent_resolve(self: Path, strict: bool = False) -> Path:
+        """Raise as an absent path under a loop would on Python 3.11-3.12."""
+        if self == absent_root:
+            if strict:
+                msg = f"No such file or directory: {self!r}"
+                raise FileNotFoundError(msg)
+            msg = f"Symlink loop from {self!r}"
+            raise RuntimeError(msg)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_absent_resolve)
+    assert prepare_skills_plugin(sbx.home, writable_roots=(absent_root,)) is None
+    assert not (sbx.home / ".cache" / "agsrv-skills").exists()
+
+
 def test_skills_plugin_skips_store_containing_writable_root(sbx: SandboxEnv) -> None:
     """A writable root inside the skill store also skips loading."""
     skills = owner_skills(sbx)
