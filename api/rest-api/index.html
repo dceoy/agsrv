@@ -141,6 +141,10 @@
               <ul class="nav flex-column">
               </ul>
             </li>
+            <li class="nav-item" data-bs-level="2"><a href="#get-v1activity" class="nav-link">GET /v1/activity</a>
+              <ul class="nav flex-column">
+              </ul>
+            </li>
             <li class="nav-item" data-bs-level="2"><a href="#errors" class="nav-link">Errors</a>
               <ul class="nav flex-column">
               </ul>
@@ -513,6 +517,37 @@ restart</strong>, and what happens depends on how the server stopped:</p>
 <p>Retry with the same <code>Idempotency-Key</code> instead of a new key after a crash, so a
 rescheduled job is not run twice. Completed results remain until expiry.
 The old SSE stream endpoint is deliberately removed.</p>
+<h2 id="get-v1activity"><code>GET /v1/activity</code><a class="headerlink" href="#get-v1activity" title="Permanent link">&para;</a></h2>
+<p>Returns a snapshot of in-flight operations only (also <code>agsrv client activity</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="p">{</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="w">  </span><span class="nt">"generated_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2026-01-01T00:00:00Z"</span><span class="p">,</span>
+<a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="w">  </span><span class="nt">"activities"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="w">    </span><span class="p">{</span>
+<a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="w">      </span><span class="nt">"activity_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"q_0123456789abcdef"</span><span class="p">,</span>
+<a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="w">      </span><span class="nt">"kind"</span><span class="p">:</span><span class="w"> </span><span class="s2">"sync_query"</span><span class="p">,</span>
+<a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="w">      </span><span class="nt">"agent"</span><span class="p">:</span><span class="w"> </span><span class="s2">"codex"</span><span class="p">,</span>
+<a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="w">      </span><span class="nt">"model"</span><span class="p">:</span><span class="w"> </span><span class="s2">"gpt-x"</span><span class="p">,</span>
+<a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="w">      </span><span class="nt">"workspace"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/srv/workspaces/myproject"</span><span class="p">,</span>
+<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="w">      </span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="s2">"running"</span><span class="p">,</span>
+<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="w">      </span><span class="nt">"waiting_for"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="p">,</span>
+<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="w">      </span><span class="nt">"job_id"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="p">,</span>
+<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a><span class="w">      </span><span class="nt">"started_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2026-01-01T00:00:00Z"</span>
+<a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a><span class="w">    </span><span class="p">}</span>
+<a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a><span class="w">  </span><span class="p">],</span>
+<a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="w">  </span><span class="nt">"counts"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"sync_query"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"job"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"total"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">},</span>
+<a id="__codelineno-9-17" name="__codelineno-9-17" href="#__codelineno-9-17"></a><span class="w">  </span><span class="nt">"capacity"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"claude"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span><span class="w"> </span><span class="nt">"codex"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">},</span><span class="w"> </span><span class="nt">"muse"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span><span class="w"> </span><span class="nt">"agy"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">}}</span>
+<a id="__codelineno-9-18" name="__codelineno-9-18" href="#__codelineno-9-18"></a><span class="p">}</span>
+</code></pre></div>
+<p><code>kind</code> is <code>sync_query</code> or <code>job</code> (a job is never also counted as a synchronous
+query); <code>agent</code> is <code>claude</code>, <code>codex</code>, <code>muse</code>, or <code>agy</code>. <code>model</code> is the
+requested model or null and <code>workspace</code> an absolute path or null. <code>state</code> is
+<code>running</code> or <code>waiting</code>; while waiting, <code>waiting_for</code> is <code>slot</code>, <code>workspace</code>,
+or <code>probe</code>. Entries sort by <code>started_at</code>, then <code>activity_id</code>. Prompts,
+results, headers, credentials, and environment values are never exposed.
+<code>/health</code>, <code>/v1/info</code>, <code>/v1/agents</code>, rate limits, <code>/v1/activity</code> itself, and
+standalone availability probes are excluded. <code>capacity.&lt;agent&gt;.in_use</code> counts
+held agent slots, including detached cleanup after a disconnect; utility
+slots are excluded.</p>
 <h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
