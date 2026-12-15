@@ -793,11 +793,6 @@ async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
     # Admission and the cheap preflight precede any queueing, as for the
     # other agent paths; the descriptor is released when the task finishes.
     admitted = anchors.admit(cwd, scratch=body.cwd is None)
-    try:
-        check_space(settings, anchors, admitted)
-    except BaseException:
-        admitted.close()
-        raise
     activity_stack = ExitStack()
     activity = activity_stack.enter_context(
         request.app.state.activity.track(
@@ -834,6 +829,7 @@ async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
                     )
 
     try:
+        check_space(settings, anchors, admitted)
         task = asyncio.create_task(execute())
     except BaseException:
         admitted.close()
@@ -1416,10 +1412,12 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                 with suppress(asyncio.CancelledError):
                     await watcher
             finally:
-                admitted.close()
-                if not lease.claimed:
-                    lease.release()
-                activity_stack.close()
+                try:
+                    admitted.close()
+                    if not lease.claimed:
+                        lease.release()
+                finally:
+                    activity_stack.close()
 
     _ = run_query
 
