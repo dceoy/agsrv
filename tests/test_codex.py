@@ -685,8 +685,11 @@ async def test_codex_deadline_and_disconnect(
     closed.clear()
     monkeypatch.setattr(main, "DISCONNECT_POLL_INTERVAL", 0.01)
     task = asyncio.create_task(
-        main._codex_query_with_disconnect(  # pyright: ignore[reportPrivateUsage]
-            CodexQueryRequest(agent="codex", prompt="x"), request
+        main._with_disconnect(  # pyright: ignore[reportPrivateUsage]
+            request,
+            main._codex_query(  # pyright: ignore[reportPrivateUsage]
+                CodexQueryRequest(agent="codex", prompt="x"), request
+            ),
         )
     )
     await started.wait()
@@ -702,8 +705,11 @@ async def test_codex_deadline_and_disconnect(
     request = Request({"type": "http", "app": app}, receive)
     started.clear()
     task = asyncio.create_task(
-        main._codex_query_with_disconnect(  # pyright: ignore[reportPrivateUsage]
-            CodexQueryRequest(agent="codex", prompt="x"), request
+        main._with_disconnect(  # pyright: ignore[reportPrivateUsage]
+            request,
+            main._codex_query(  # pyright: ignore[reportPrivateUsage]
+                CodexQueryRequest(agent="codex", prompt="x"), request
+            ),
         )
     )
     await started.wait()

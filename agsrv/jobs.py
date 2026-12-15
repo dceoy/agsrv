@@ -677,29 +677,6 @@ class JobManager:
         finally:
             await self._release_workspace(cwd)
 
-    async def _execute_agy(
-        self, body: AgyQueryRequest, admitted: Admitted, lease: _SlotLease
-    ) -> dict[str, Any]:
-        """Run an agy job; its slot follows a child that outlives the turn.
-
-        Returns:
-            The agy result envelope.
-        """
-        settings: Settings = self.app.state.settings
-        async with (
-            turn_tmpdir(settings, self.app.state.anchors, admitted) as tmpdir,
-            idle_guard(settings.turn_idle_seconds),
-        ):
-            return await agy.run_agy(
-                prompt=body.prompt,
-                cwd=str(admitted.path),
-                model=body.model or settings.agy_model,
-                binary=settings.agy_bin,
-                tmpdir=str(tmpdir),
-                sandbox=body.sandbox,
-                lease=lease,
-            )
-
     async def _execute(
         self,
         body: AnyRequest,
@@ -767,7 +744,20 @@ class JobManager:
             if not settings.agy_enabled:
                 msg = "agy unavailable"
                 raise agy.AgyUnavailableError(msg)
-            return await self._execute_agy(body, admitted, lease)
+            # The slot follows a child that may outlive the turn.
+            async with (
+                turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                idle_guard(idle),
+            ):
+                return await agy.run_agy(
+                    prompt=body.prompt,
+                    cwd=str(cwd),
+                    model=body.model or settings.agy_model,
+                    binary=settings.agy_bin,
+                    tmpdir=str(tmpdir),
+                    sandbox=body.sandbox,
+                    lease=lease,
+                )
         if not settings.muse_enabled:
             msg = "Muse unavailable"
             raise RuntimeError(msg)
