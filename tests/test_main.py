@@ -54,7 +54,11 @@ from agsrv.sandbox import (
     service_home,
 )
 from agsrv.schemas import QueryRequest
-from agsrv.security import check_sandbox_cwd, check_sandbox_request
+from agsrv.security import (
+    PreBodyGuardMiddleware,
+    check_sandbox_cwd,
+    check_sandbox_request,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -64,6 +68,9 @@ if TYPE_CHECKING:
         Iterator,
         MutableMapping,
     )
+
+    from starlette.types import Message as AsgiMessage
+    from starlette.types import Receive, Scope, Send
 
 
 def canned() -> list[Message]:
@@ -351,6 +358,87 @@ def test_auth_matrix(tmp_path: Path) -> None:
         ).status_code
         == 200
     )
+
+
+def test_auth_checked_before_body_is_read(tmp_path: Path) -> None:
+    """Unauthenticated bodies are rejected without being read or parsed."""
+    client, _ = client_for(make_settings(tmp_path))
+    resp = client.post(
+        "/v1/query",
+        content=b"{not json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 401
+    assert resp.headers["www-authenticate"] == "Bearer"
+    assert client.post("/v1/jobs", content=b"{").status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_body_guard_disconnects_after_overflow(tmp_path: Path) -> None:
+    """After an overflow the app only sees disconnects and cannot respond."""
+    seen: list[str] = []
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        seen.extend([(await receive())["type"], (await receive())["type"]])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    chunks: Iterator[AsgiMessage] = iter([
+        {"type": "http.request", "body": b"x" * 10, "more_body": True},
+    ])
+    sent: list[AsgiMessage] = []
+
+    async def receive() -> AsgiMessage:
+        await asyncio.sleep(0)
+        return next(chunks)
+
+    async def send(message: AsgiMessage) -> None:
+        await asyncio.sleep(0)
+        sent.append(message)
+
+    guard = PreBodyGuardMiddleware(app, make_settings(tmp_path, max_request_bytes=4))
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "headers": [(b"authorization", AUTH["Authorization"].encode())],
+    }
+    await guard(scope, receive, send)
+    assert seen == ["http.disconnect", "http.disconnect"]
+    assert [m.get("status") for m in sent if m["type"] == "http.response.start"] == [
+        413
+    ]
+
+
+def test_invalid_content_length_rejected(tmp_path: Path) -> None:
+    """A non-numeric Content-Length is treated as too large."""
+    client, _ = client_for(make_settings(tmp_path))
+    resp = client.post(
+        "/v1/query",
+        content=b"{}",
+        headers={**AUTH, "Content-Length": "x"},
+    )
+    assert resp.status_code == 413
+
+
+def test_request_body_size_limit(tmp_path: Path) -> None:
+    """Bodies over max_request_bytes get 413, declared or streamed."""
+    client, runner = client_for(make_settings(tmp_path, max_request_bytes=64))
+    big = {"agent": "claude", "sandbox": False, "prompt": "x" * 100}
+    assert client.post("/v1/query", json=big, headers=AUTH).status_code == 413
+
+    def chunks() -> Iterator[bytes]:
+        yield b'{"agent": "claude", "prompt": "'
+        yield b"x" * 100
+        yield b'"}'
+
+    resp = client.post(
+        "/v1/query",
+        content=chunks(),
+        headers={**AUTH, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert runner.options is None
+    small = {"agent": "claude", "sandbox": False, "prompt": "x"}
+    assert client.post("/v1/query", json=small, headers=AUTH).status_code == 200
 
 
 def test_cwd(tmp_path: Path) -> None:

@@ -28,6 +28,7 @@ _DEFAULT_JOBS_MAX_PENDING = 32
 _DEFAULT_JOBS_RETENTION_SECONDS = 86400
 _DEFAULT_JOBS_MAX_PAYLOAD_BYTES = 262144
 _DEFAULT_JOBS_MAX_RESULT_BYTES = 1048576
+_DEFAULT_MAX_REQUEST_BYTES = 1048576
 _DEFAULT_TMP_MIN_FREE_BYTES = 536870912
 _DEFAULT_WORKSPACE_MIN_FREE_BYTES = 1073741824
 
@@ -170,6 +171,8 @@ class Settings:
         jobs_retention_seconds: Retention for completed jobs and deduplication keys.
         jobs_max_payload_bytes: Maximum validated request size.
         jobs_max_result_bytes: Maximum persisted response size.
+        max_request_bytes: Maximum raw HTTP request body size, enforced
+            before the body is read.
         tmp_staging_dirs: ``(workspace mount root, staging directory)`` pairs.
             Each staging directory must be service-owned, mode 0700, outside the
             workspace root and on the mount it serves. Required: startup fails
@@ -208,6 +211,7 @@ class Settings:
     jobs_retention_seconds: int = _DEFAULT_JOBS_RETENTION_SECONDS
     jobs_max_payload_bytes: int = _DEFAULT_JOBS_MAX_PAYLOAD_BYTES
     jobs_max_result_bytes: int = _DEFAULT_JOBS_MAX_RESULT_BYTES
+    max_request_bytes: int = _DEFAULT_MAX_REQUEST_BYTES
 
     tmp_min_free_bytes: int = _DEFAULT_TMP_MIN_FREE_BYTES
     workspace_min_free_bytes: int = _DEFAULT_WORKSPACE_MIN_FREE_BYTES
@@ -239,6 +243,7 @@ class Settings:
             "jobs_max_pending",
             "jobs_max_payload_bytes",
             "jobs_max_result_bytes",
+            "max_request_bytes",
         ):
             if getattr(self, name) < 1:
                 msg = f"AGSRV_{name.upper()} must be at least 1"
@@ -345,5 +350,8 @@ class Settings:
             ),
             jobs_max_result_bytes=_env_int(
                 "AGSRV_JOBS_MAX_RESULT_BYTES", _DEFAULT_JOBS_MAX_RESULT_BYTES
+            ),
+            max_request_bytes=_env_int(
+                "AGSRV_MAX_REQUEST_BYTES", _DEFAULT_MAX_REQUEST_BYTES
             ),
         )

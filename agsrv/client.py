@@ -692,7 +692,12 @@ def _callback(
     ] = None,
     api_key: Annotated[
         str | None,
-        typer.Option("--api-key", help="Bearer token (default: AGSRV_API_KEY)."),
+        typer.Option(
+            "--api-key",
+            help="Bearer token (default: AGSRV_API_KEY). Discouraged: other "
+            "local users can read process arguments; prefer AGSRV_API_KEY or "
+            "--env-file.",
+        ),
     ] = None,
     env_file: Annotated[
         Path | None,
@@ -721,6 +726,12 @@ def _callback(
     ] = DEFAULT_STDOUT_CHARS,
 ) -> None:
     """Configure shared client options."""
+    if api_key is not None:
+        typer.echo(
+            "warning: --api-key exposes the key in the process list and shell "
+            "history; use AGSRV_API_KEY or --env-file instead",
+            err=True,
+        )
     ctx.obj = _GlobalOptions(
         base_url=base_url,
         api_key=api_key,

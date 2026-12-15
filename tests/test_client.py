@@ -313,7 +313,7 @@ def test_main_query_all_agents_and_prompt_sources(
         "--no-messages",
     ])
     assert rc == 0
-    capsys.readouterr()
+    assert "warning: --api-key exposes the key" in capsys.readouterr().err
     sent = json.loads(stub_server.requests[-1].body.decode("utf-8"))
     assert sent == {
         "agent": "claude",

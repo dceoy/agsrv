@@ -119,6 +119,7 @@ invalid (for example `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS`).
 | `AGSRV_JOBS_RETENTION_SECONDS`   | `86400`                          | Terminal record and idempotency-key retention (24 h) |
 | `AGSRV_JOBS_MAX_PAYLOAD_BYTES`   | `262144`                         | Maximum canonical request size |
 | `AGSRV_JOBS_MAX_RESULT_BYTES`    | `1048576`                        | Maximum persisted result size |
+| `AGSRV_MAX_REQUEST_BYTES`        | `1048576`                        | Maximum raw request body (413), checked with credentials before the body is read |
 | `AGSRV_CLAUDE_SANDBOX_ALLOWED_DOMAINS` | GitHub, PyPI, and npm hosts (see below) | Claude: comma-separated egress allow-list for sandboxed Bash; set-but-empty means no egress |
 
 Each turn uses a private `.agsrv-tmp-<random>` directory in its working
