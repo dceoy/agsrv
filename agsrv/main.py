@@ -1412,12 +1412,10 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                 with suppress(asyncio.CancelledError):
                     await watcher
             finally:
-                try:
-                    admitted.close()
-                    if not lease.claimed:
-                        lease.release()
-                finally:
-                    activity_stack.close()
+                activity_stack.close()
+                admitted.close()
+                if not lease.claimed:
+                    lease.release()
 
     _ = run_query
 
