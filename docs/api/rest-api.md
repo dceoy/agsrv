@@ -404,6 +404,22 @@ the same API key can read the same jobs**; use separate server credentials and
 instances if isolation between clients is needed. No raw internal errors or
 credentials are included in job status.
 
+The in-process scheduler **does not guarantee completion across a server
+restart**, and what happens depends on how the server stopped:
+
+- **Graceful shutdown** (SIGTERM, SIGINT) cancels every unfinished job: queued
+  and running jobs both become `interrupted` (`server_interrupted`).
+- **Abrupt termination** (crash, SIGKILL, power loss) leaves records unfinished.
+  On the next start, jobs that had started become `interrupted` without
+  replaying side effects. Jobs that were still queued (`started_at` is null)
+  are re-validated against the current policy and **run again**; one that no
+  longer validates or lacks free space fails with `revalidation_failed`, and
+  any beyond `AGSRV_JOBS_MAX_PENDING` fail with `queue_full`.
+
+Retry with the same `Idempotency-Key` instead of a new key after a crash, so a
+rescheduled job is not run twice. Completed results remain until expiry.
+The old SSE stream endpoint is deliberately removed.
+
 ## `GET /v1/activity`
 
 Returns a snapshot of in-flight operations only (also `agsrv client activity`):
@@ -439,22 +455,6 @@ results, headers, credentials, and environment values are never exposed.
 standalone availability probes are excluded. `capacity.<agent>.in_use` counts
 held agent slots, including detached cleanup after a disconnect; utility
 slots are excluded.
-
-The in-process scheduler **does not guarantee completion across a server
-restart**, and what happens depends on how the server stopped:
-
-- **Graceful shutdown** (SIGTERM, SIGINT) cancels every unfinished job: queued
-  and running jobs both become `interrupted` (`server_interrupted`).
-- **Abrupt termination** (crash, SIGKILL, power loss) leaves records unfinished.
-  On the next start, jobs that had started become `interrupted` without
-  replaying side effects. Jobs that were still queued (`started_at` is null)
-  are re-validated against the current policy and **run again**; one that no
-  longer validates or lacks free space fails with `revalidation_failed`, and
-  any beyond `AGSRV_JOBS_MAX_PENDING` fail with `queue_full`.
-
-Retry with the same `Idempotency-Key` instead of a new key after a crash, so a
-rescheduled job is not run twice. Completed results remain until expiry.
-The old SSE stream endpoint is deliberately removed.
 
 ## Errors
 
