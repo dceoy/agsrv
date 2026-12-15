@@ -72,6 +72,22 @@ async def _poll_activity(
     pytest.fail(f"activity predicate not met; last={last!r}")
 
 
+async def _poll_detached_capacity(
+    http: httpx.AsyncClient, agent: str, in_use: int, wait_seconds: float = 3.0
+) -> dict[str, Any]:
+    """Poll until no activity is visible and ``agent`` capacity is ``in_use``."""
+    deadline = time.monotonic() + wait_seconds
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        response = await http.get("/v1/activity")
+        assert response.status_code == 200
+        last = response.json()
+        if last["activities"] == [] and last["capacity"][agent]["in_use"] == in_use:
+            return last
+        await asyncio.sleep(0.01)
+    pytest.fail(f"detached capacity not {in_use} for {agent}; last={last!r}")
+
+
 def _async_client(app: FastAPI) -> httpx.AsyncClient:
     """Build an async client bound to ``app`` with auth."""
     return httpx.AsyncClient(
@@ -522,6 +538,126 @@ async def test_muse_workspace_then_running(
             await stack.aclose()
 
 
+def _cleanup_blocked_runner(
+    agent: str,
+    started: asyncio.Event,
+    closing: asyncio.Event,
+    release: asyncio.Event,
+) -> Callable[..., Any]:
+    """Build a fake runner that pauses in cancellation cleanup until released."""
+
+    async def run(**_kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type]
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closing.set()
+            await release.wait()
+        return _envelope(agent)
+
+    return run
+
+
+async def _exercise_detached_disconnect(
+    agent: str,
+    app: FastAPI,
+    payload: dict[str, Any],
+    started: asyncio.Event,
+    closing: asyncio.Event,
+    release: asyncio.Event,
+) -> None:
+    """Cancel a query; activity vanishes while detached cleanup holds the slot."""
+    async with _async_client(app) as http:
+        task = asyncio.create_task(http.post("/v1/query", json=payload))
+        await asyncio.wait_for(started.wait(), 3)
+        body = await _poll_activity(http, lambda items: len(items) == 1)
+        assert body["activities"][0]["agent"] == agent
+        assert body["activities"][0]["state"] == "running"
+        assert body["capacity"][agent]["in_use"] == 1
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(closing.wait(), 3)
+        body = await _poll_detached_capacity(http, agent, 1)
+        assert body["counts"] == {"sync_query": 0, "job": 0, "total": 0}
+        release.set()
+        body = await _poll_detached_capacity(http, agent, 0)
+        assert body["activities"] == []
+
+
+@pytest.mark.asyncio
+async def test_codex_detached_cleanup_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex disconnect hides activity but keeps capacity until cleanup ends."""
+    started, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(
+        codex, "run_codex", _cleanup_blocked_runner("codex", started, closing, release)
+    )
+    app = create_app(_settings(tmp_path), FakeRunner())
+    app.state.anchors.open()
+    _healthy(app, "codex")
+    await _exercise_detached_disconnect(
+        "codex",
+        app,
+        {"agent": "codex", "prompt": "x", "cwd": "."},
+        started,
+        closing,
+        release,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agy_detached_cleanup_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agy disconnect hides activity but keeps capacity until cleanup ends."""
+    started, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def probe(_binary: str, _lease: Any = None) -> bool:  # ruff: ignore[any-type]
+        await asyncio.sleep(0)
+        return True
+
+    monkeypatch.setattr(agy, "probe", probe)
+    monkeypatch.setattr(
+        agy, "run_agy", _cleanup_blocked_runner("agy", started, closing, release)
+    )
+    app = create_app(_settings(tmp_path, agy_enabled=True), FakeRunner())
+    app.state.anchors.open()
+    await _exercise_detached_disconnect(
+        "agy",
+        app,
+        {"agent": "agy", "prompt": "x"},
+        started,
+        closing,
+        release,
+    )
+
+
+@pytest.mark.asyncio
+async def test_muse_detached_cleanup_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Muse disconnect hides activity but keeps capacity until cleanup ends."""
+    started, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(
+        muse, "run_muse", _cleanup_blocked_runner("muse", started, closing, release)
+    )
+    app = create_app(
+        _settings(tmp_path, muse_enabled=True, muse_bin="muse"), FakeRunner()
+    )
+    app.state.anchors.open()
+    _healthy(app, "muse")
+    await _exercise_detached_disconnect(
+        "muse",
+        app,
+        {"agent": "muse", "prompt": "x", "cwd": "."},
+        started,
+        closing,
+        release,
+    )
+
+
 async def _settle_job(app: FastAPI, job_id: str) -> dict[str, Any]:
     """Wait until a submitted job reaches a terminal state."""
     deadline = time.monotonic() + 5
@@ -559,6 +695,60 @@ async def test_job_running_no_double_count(tmp_path: Path) -> None:
         assert body["counts"] == {"sync_query": 0, "job": 1, "total": 1}
         assert body["capacity"]["claude"]["in_use"] == 1
         assert PROMPT_SENTINEL not in json.dumps(body)
+        runner.release.set()
+        settled = await _settle_job(app, job_id)
+        assert settled["status"] == "succeeded"
+        assert (await http.get("/v1/activity")).json()["activities"] == []
+
+
+@pytest.mark.asyncio
+async def test_job_claude_probe_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Claude job blocked in the probe reports waiting/probe, then running."""
+    probing, release_probe = asyncio.Event(), asyncio.Event()
+
+    async def probe(_runner: Any, _settings: Any) -> bool:  # ruff: ignore[any-type]
+        probing.set()
+        await release_probe.wait()
+        return True
+
+    monkeypatch.setattr("agsrv.claude.probe", probe)
+    runner = BlockingRunner()
+    app = create_app(_settings(tmp_path), runner)
+    app.state.anchors.open()
+    async with _async_client(app) as http:
+        accepted = app.state.jobs.submit(
+            QueryRequest(agent="claude", prompt="x", sandbox=False, cwd="."),
+            AUTH["Authorization"],
+            None,
+        )
+        job_id = accepted["job_id"]
+        await asyncio.wait_for(probing.wait(), 3)
+        body = await _poll_activity(
+            http,
+            lambda items: (
+                items
+                and items[0]["job_id"] == job_id
+                and items[0]["waiting_for"] == "probe"
+            ),
+        )
+        (entry,) = body["activities"]
+        assert entry["kind"] == "job"
+        assert entry["agent"] == "claude"
+        assert entry["state"] == "waiting"
+        assert body["capacity"]["claude"]["in_use"] == 1
+        assert app.state.jobs.get(job_id, AUTH["Authorization"])["status"] == "running"
+        activity_id = entry["activity_id"]
+        release_probe.set()
+        await asyncio.wait_for(runner.started.wait(), 3)
+        body = await _poll_activity(
+            http,
+            lambda items: items and items[0]["state"] == "running",
+        )
+        assert body["activities"][0]["activity_id"] == activity_id
+        assert body["activities"][0]["waiting_for"] is None
+        assert body["capacity"]["claude"]["in_use"] == 1
         runner.release.set()
         settled = await _settle_job(app, job_id)
         assert settled["status"] == "succeeded"

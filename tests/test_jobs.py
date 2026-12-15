@@ -657,7 +657,7 @@ def test_oversized_results_preserve_success(
     app = create_app(_settings(tmp_path, jobs_max_result_bytes=max_bytes))
 
     async def oversized_result(
-        _body: object, _cwd: object, _lease: object
+        _body: object, _cwd: object, _lease: object, **_kwargs: object
     ) -> dict[str, Any]:
         await asyncio.sleep(0)
         result: dict[str, Any] = {

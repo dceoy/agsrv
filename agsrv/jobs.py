@@ -705,6 +705,8 @@ class JobManager:
         body: AnyRequest,
         admitted: Admitted,
         lease: _SlotLease,
+        *,
+        activity: Activity | None = None,
     ) -> dict[str, Any]:
         """Run a job turn in its already-held agent slot.
 
@@ -725,6 +727,8 @@ class JobManager:
             if not await _claude_available(self.app, lease=lease):
                 msg = "Claude unavailable"
                 raise RuntimeError(msg)
+            if activity is not None:
+                activity.run()
             async with turn_tmpdir(settings, anchors, admitted) as tmpdir:
                 home = service_home() if body.sandbox else None
                 options = build_options(body, settings, cwd, home, tmpdir)
@@ -805,8 +809,11 @@ class JobManager:
                 lease = await self._acquire_turn(body, cwd, job_id, activity=activity)
                 if not self._mark_running(job_id):
                     return
-                activity.run()
-                result = await self._execute(body, admitted, lease)
+                if isinstance(body, QueryRequest):
+                    activity.wait("probe")
+                else:
+                    activity.run()
+                result = await self._execute(body, admitted, lease, activity=activity)
             if result.get("is_error"):
                 self._finish(
                     job_id, "failed", result, result.get("error_code") or "agent_failed"
