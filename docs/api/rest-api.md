@@ -420,6 +420,42 @@ Retry with the same `Idempotency-Key` instead of a new key after a crash, so a
 rescheduled job is not run twice. Completed results remain until expiry.
 The old SSE stream endpoint is deliberately removed.
 
+## `GET /v1/activity`
+
+Returns a snapshot of in-flight operations only (also `agsrv client activity`):
+
+```json
+{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "activities": [
+    {
+      "activity_id": "q_0123456789abcdef",
+      "kind": "sync_query",
+      "agent": "codex",
+      "model": "gpt-x",
+      "workspace": "/srv/workspaces/myproject",
+      "state": "running",
+      "waiting_for": null,
+      "job_id": null,
+      "started_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "counts": {"sync_query": 1, "job": 0, "total": 1},
+  "capacity": {"claude": {"limit": 4, "in_use": 0}, "codex": {"limit": 4, "in_use": 1}, "muse": {"limit": 4, "in_use": 0}, "agy": {"limit": 4, "in_use": 0}}
+}
+```
+
+`kind` is `sync_query` or `job` (a job is never also counted as a synchronous
+query); `agent` is `claude`, `codex`, `muse`, or `agy`. `model` is the
+requested model or null and `workspace` an absolute path or null. `state` is
+`running` or `waiting`; while waiting, `waiting_for` is `slot`, `workspace`,
+or `probe`. Entries sort by `started_at`, then `activity_id`. Prompts,
+results, headers, credentials, and environment values are never exposed.
+`/health`, `/v1/info`, `/v1/agents`, rate limits, `/v1/activity` itself, and
+standalone availability probes are excluded. `capacity.<agent>.in_use` counts
+held agent slots, including detached cleanup after a disconnect; utility
+slots are excluded.
+
 ## Errors
 
 | Status | Meaning                                                                |

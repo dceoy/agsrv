@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import ExitStack, aclosing, asynccontextmanager, suppress
+from datetime import UTC, datetime
 from importlib.metadata import version as _package_version
 from typing import TYPE_CHECKING, Annotated, Any, TypeVar, cast
 
@@ -15,6 +16,7 @@ from pydantic import Field, TypeAdapter
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agsrv import agy, claude, codex, muse
+from agsrv.activity import Registry
 from agsrv.claude import (
     AgentExecutionError,
     AgentRunner,
@@ -27,8 +29,12 @@ from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mar
 from agsrv.jobs import JobManager
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
+    ActivityCounts,
+    ActivityEntry,
+    ActivityResponse,
     AgyQueryRequest,
     AgyQueryResponse,
+    CapacityEntry,
     CodexQueryRequest,
     CodexQueryResponse,
     InfoResponse,
@@ -376,8 +382,14 @@ async def _codex_query(  # ruff: ignore[complex-structure]
     admitted = anchors.admit(cwd, scratch=body.cwd is None)
     handed_off = False
     lease: _SlotLease | None = None
+    activity_stack = ExitStack()
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         check_space(settings, anchors, admitted)
+        activity = activity_stack.enter_context(
+            request.app.state.activity.track(
+                "sync_query", "codex", model=body.model, workspace=cwd
+            )
+        )
         semaphore: asyncio.Semaphore = request.app.state.codex_semaphore
         if semaphore.locked():
             raise HTTPException(  # ruff: ignore[raise-within-try]
@@ -387,6 +399,7 @@ async def _codex_query(  # ruff: ignore[complex-structure]
         lease = _SlotLease(semaphore)
 
         async def execute() -> dict[str, Any]:
+            activity.wait("workspace")
             async with (
                 request.app.state.jobs.workspace(
                     cwd, wait=settings.workspace_lease_wait_seconds
@@ -394,6 +407,7 @@ async def _codex_query(  # ruff: ignore[complex-structure]
                 turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 idle_guard(settings.turn_idle_seconds),
             ):
+                activity.run()
                 return await codex.run_codex(
                     prompt=body.prompt,
                     cwd=str(cwd),
@@ -407,6 +421,7 @@ async def _codex_query(  # ruff: ignore[complex-structure]
                 )
 
         async with asyncio.timeout(timeout):
+            activity.wait("probe")
             if not await _codex_available(request.app, lease=lease):
                 raise HTTPException(  # ruff: ignore[raise-within-try]
                     status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -430,6 +445,7 @@ async def _codex_query(  # ruff: ignore[complex-structure]
             status.HTTP_502_BAD_GATEWAY, "agent execution failed"
         ) from exc
     finally:
+        activity_stack.close()
         if not handed_off:
             admitted.close()
         if lease is not None and not lease.claimed:
@@ -536,11 +552,18 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
         )
     admitted = anchors.admit(cwd, scratch=body.cwd is None)
     handed_off = False
+    activity_stack = ExitStack()
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         check_space(settings, anchors, admitted)
+        activity = activity_stack.enter_context(
+            request.app.state.activity.track(
+                "sync_query", "agy", model=body.model, workspace=cwd
+            )
+        )
         async with _semaphore_slot(request.app.state.agy_semaphore) as lease:
 
             async def execute() -> dict[str, Any]:
+                activity.wait("workspace")
                 async with (
                     request.app.state.jobs.workspace(
                         cwd, wait=settings.workspace_lease_wait_seconds
@@ -548,6 +571,7 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                     idle_guard(settings.turn_idle_seconds),
                 ):
+                    activity.run()
                     return await agy.run_agy(
                         prompt=body.prompt,
                         cwd=str(cwd),
@@ -559,6 +583,7 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
                     )
 
             async with asyncio.timeout(timeout):
+                activity.wait("probe")
                 if not await _agy_available(request.app, lease=lease):
                     raise HTTPException(  # ruff: ignore[raise-within-try]
                         status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -590,6 +615,7 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
             status.HTTP_502_BAD_GATEWAY, "agent execution failed"
         ) from exc
     finally:
+        activity_stack.close()
         if not handed_off:
             admitted.close()
 
@@ -743,7 +769,7 @@ async def _await_muse(operation: Coroutine[Any, Any, T], lease: _SlotLease) -> T
         raise
 
 
-async def _muse_query(  # ruff: ignore[complex-structure]
+async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
     body: MuseQueryRequest, request: Request
 ) -> dict[str, Any]:
     settings: Settings = request.app.state.settings
@@ -768,38 +794,47 @@ async def _muse_query(  # ruff: ignore[complex-structure]
     # Admission and the cheap preflight precede any queueing, as for the
     # other agent paths; the descriptor is released when the task finishes.
     admitted = anchors.admit(cwd, scratch=body.cwd is None)
+    activity_stack = ExitStack()
+    activity = activity_stack.enter_context(
+        request.app.state.activity.track(
+            "sync_query", "muse", model=body.model, workspace=cwd
+        )
+    )
+    activity.wait("workspace")
 
     async def execute() -> dict[str, Any]:
-        async with (
-            request.app.state.jobs.workspace(
-                cwd, wait=settings.workspace_lease_wait_seconds
-            ),
-            _muse_slot(request.app) as lease,
+        async with request.app.state.jobs.workspace(
+            cwd, wait=settings.workspace_lease_wait_seconds
         ):
-            if not await _muse_available(request.app, lease=lease):
-                raise HTTPException(
-                    status.HTTP_503_SERVICE_UNAVAILABLE,
-                    "Muse is disabled or unavailable",
-                )
-            async with (
-                turn_tmpdir(settings, anchors, admitted) as tmpdir,
-                idle_guard(settings.turn_idle_seconds),
-            ):
-                return await muse.run_muse(
-                    prompt=body.prompt,
-                    cwd=str(cwd),
-                    model=body.model or settings.muse_model,
-                    effort=body.effort,
-                    binary=settings.muse_bin,
-                    tmpdir=str(tmpdir),
-                    sandbox=body.sandbox,
-                )
+            activity.wait("slot")
+            async with _muse_slot(request.app) as lease:
+                activity.wait("probe")
+                if not await _muse_available(request.app, lease=lease):
+                    raise HTTPException(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        "Muse is disabled or unavailable",
+                    )
+                activity.run()
+                async with (
+                    turn_tmpdir(settings, anchors, admitted) as tmpdir,
+                    idle_guard(settings.turn_idle_seconds),
+                ):
+                    return await muse.run_muse(
+                        prompt=body.prompt,
+                        cwd=str(cwd),
+                        model=body.model or settings.muse_model,
+                        effort=body.effort,
+                        binary=settings.muse_bin,
+                        tmpdir=str(tmpdir),
+                        sandbox=body.sandbox,
+                    )
 
     try:
         check_space(settings, anchors, admitted)
         task = asyncio.create_task(execute())
     except BaseException:
         admitted.close()
+        activity_stack.close()
         raise
     task.add_done_callback(lambda _: admitted.close())
     try:
@@ -831,6 +866,8 @@ async def _muse_query(  # ruff: ignore[complex-structure]
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, "agent execution failed"
         ) from exc
+    finally:
+        activity_stack.close()
 
 
 async def _muse_query_with_disconnect(
@@ -888,6 +925,40 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
             max_concurrency=settings.claude_max_concurrency,
             auth_required=bool(settings.api_key and settings.api_key.strip()),
             sandbox_allowed_domains=list(settings.claude_sandbox_allowed_domains),
+        )
+
+    @app.get("/v1/activity", dependencies=[Auth], response_model=ActivityResponse)
+    async def activity() -> ActivityResponse:  # pyright: ignore[reportUnusedFunction]
+        """Report in-flight agent operations and per-agent capacity.
+
+        Returns:
+            Snapshot with contract fields only; never prompts or results.
+        """
+        entries = app.state.activity.snapshot()
+        counts = ActivityCounts(
+            sync_query=sum(1 for e in entries if e.kind == "sync_query"),
+            job=sum(1 for e in entries if e.kind == "job"),
+            total=len(entries),
+        )
+        capacity: dict[str, CapacityEntry] = {}
+        for agent, limit, semaphore in (
+            ("claude", settings.claude_max_concurrency, app.state.semaphore),
+            ("codex", settings.codex_max_concurrency, app.state.codex_semaphore),
+            ("muse", settings.muse_max_concurrency, app.state.muse_semaphore),
+            ("agy", settings.agy_max_concurrency, app.state.agy_semaphore),
+        ):
+            # asyncio.Semaphore has no public remaining-value API; _value is
+            # its free-slot count, so in_use includes detached cleanup that
+            # still holds a slot and excludes utility slots (other pools).
+            capacity[agent] = CapacityEntry(
+                limit=limit,
+                in_use=limit - semaphore._value,  # ruff: ignore[private-member-access]  # pyright: ignore[reportPrivateUsage]
+            )
+        return ActivityResponse(
+            generated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            activities=[ActivityEntry.model_validate(e.public()) for e in entries],
+            counts=counts,
+            capacity=capacity,
         )
 
     @app.get("/v1/agents", dependencies=[Auth])
@@ -1209,6 +1280,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
     _ = (
         health,
         info,
+        activity,
         agents,
         claude_rate_limits,
         rate_limits,
@@ -1261,6 +1333,12 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
         )
         cwd = admitted.path
         lease = _SlotLease(semaphore)
+        activity_stack = ExitStack()
+        activity = activity_stack.enter_context(
+            request.app.state.activity.track(
+                "sync_query", "claude", model=body.model, workspace=cwd
+            )
+        )
         agent_runner: AgentRunner = request.app.state.runner
         task = cast("asyncio.Task[object]", asyncio.current_task())
 
@@ -1278,17 +1356,20 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
         options_built = False
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             async with asyncio.timeout(timeout):
+                activity.wait("probe")
                 if not await _claude_available(request.app, lease=lease):
                     raise HTTPException(  # ruff: ignore[raise-within-try]
                         status.HTTP_503_SERVICE_UNAVAILABLE,
                         "Claude is disabled or unavailable",
                     )
+                activity.wait("workspace")
                 async with (
                     request.app.state.jobs.workspace(
                         cwd, wait=settings.workspace_lease_wait_seconds
                     ),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 ):
+                    activity.run()
                     options = build_options(body, settings, cwd, home, tmpdir)
                     mark = new_turn_mark()
                     options.env = {**options.env, TURN_MARK_ENV: mark}
@@ -1332,6 +1413,7 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                 with suppress(asyncio.CancelledError):
                     await watcher
             finally:
+                activity_stack.close()
                 admitted.close()
                 if not lease.claimed:
                     lease.release()
@@ -1472,6 +1554,7 @@ def create_app(
     app.state.agy_usage_lock = asyncio.Lock()
     app.state.agy_usage_expires = 0.0
     app.state.agy_usage = {}
+    app.state.activity = Registry()
     app.state.jobs = JobManager(app)
     _add_meta_routes(app, settings)
     _add_query_routes(app)

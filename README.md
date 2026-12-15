@@ -26,6 +26,7 @@ disconnect, and retrieve the result later.
 | GET    | `/v1/jobs`        | yes  | List your jobs (`?status=`, `?limit=`)   |
 | GET    | `/v1/jobs/{job_id}` | yes | Poll status and terminal result         |
 | POST   | `/v1/jobs/{job_id}/cancel` | yes | Request cancellation             |
+| GET    | `/v1/activity`     | yes  | In-flight operations and capacity      |
 
 See [docs/api/rest-api.md](docs/api/rest-api.md) for the full reference.
 
@@ -478,6 +479,50 @@ failure of the turn reports `agy_rpc_error` (numeric code in `backend.error_code
 result exceeds the size limit, `result_truncated: true` preserves a minimal
 outcome summary. Shared API keys represent one caller and authorize access to the
 same job records; use a separate server/key for caller isolation.
+
+## Activity contract
+
+`GET /v1/activity` (same bearer auth as `/v1/jobs`; also available as
+`agsrv client activity`) returns a point-in-time snapshot of in-flight
+operations only. It never exposes prompts, results, headers, credentials, or
+environment values.
+
+```json
+{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "activities": [
+    {
+      "activity_id": "q_0123456789abcdef",
+      "kind": "sync_query",
+      "agent": "codex",
+      "model": "gpt-x",
+      "workspace": "/srv/workspaces/myproject",
+      "state": "running",
+      "waiting_for": null,
+      "job_id": null,
+      "started_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "counts": {"sync_query": 1, "job": 0, "total": 1},
+  "capacity": {"claude": {"limit": 4, "in_use": 0}, "codex": {"limit": 4, "in_use": 1}, "muse": {"limit": 4, "in_use": 0}, "agy": {"limit": 4, "in_use": 0}}
+}
+```
+
+`kind` is `sync_query` or `job`; `agent` is `claude`, `codex`, `muse`, or
+`agy`. `model` is the requested model or null, `workspace` is an absolute path
+or null, and `job_id` is set only for jobs (a job is never also counted as a
+synchronous query). `state` is `running` or `waiting`; while waiting,
+`waiting_for` is `slot` (agent concurrency slot), `workspace` (exclusive
+workspace lease), or `probe` (availability handshake). Entries are sorted by
+`started_at`, then `activity_id`. Health, info, agent listings, rate limits,
+the activity call itself, and standalone availability probes are excluded.
+
+`capacity.<agent>.in_use` counts held agent slots: synchronous turns, running
+jobs, in-lease probes held for a turn, and detached cleanup that still holds a
+slot after a disconnect. Detached Codex, agy, and Muse cleanup continues after
+its activity entry disappears at disconnect, while `in_use` keeps counting the
+slot until cleanup finishes. Utility (rate-limit and listing probe) slots are
+excluded from capacity.
 
 ## Development
 

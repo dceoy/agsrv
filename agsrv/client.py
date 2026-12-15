@@ -129,6 +129,7 @@ _KNOWN_OPTIONS = _VALUE_OPTIONS | {
 
 
 _CLIENT_COMMANDS = frozenset({
+    "activity",
     "agents",
     "health",
     "info",
@@ -770,6 +771,23 @@ def cmd_info(ctx: typer.Context) -> None:
         return resp, resp.status < HTTP_ERROR_MIN
 
     _execute(ctx, "info", _run)
+
+
+@app.command("activity")
+def cmd_activity(ctx: typer.Context) -> None:
+    """Fetch GET /v1/activity."""
+
+    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp = request_json(
+            resolved.base_url,
+            "GET",
+            "/v1/activity",
+            api_key=resolved.api_key,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, "activity", _run)
 
 
 @app.command("agents")

@@ -158,3 +158,41 @@ class InfoResponse(BaseModel):
     max_concurrency: int
     auth_required: bool
     sandbox_allowed_domains: list[str]
+
+
+class ActivityEntry(BaseModel):
+    """One in-flight agent operation for ``GET /v1/activity``."""
+
+    activity_id: str
+    kind: Literal["sync_query", "job"]
+    agent: Literal["claude", "codex", "muse", "agy"]
+    model: str | None
+    workspace: str | None
+    state: Literal["running", "waiting"]
+    waiting_for: Literal["slot", "workspace", "probe"] | None
+    job_id: str | None
+    started_at: str
+
+
+class ActivityCounts(BaseModel):
+    """Activity totals by kind."""
+
+    sync_query: int
+    job: int
+    total: int
+
+
+class CapacityEntry(BaseModel):
+    """Concurrency capacity for one agent."""
+
+    limit: int
+    in_use: int
+
+
+class ActivityResponse(BaseModel):
+    """Snapshot of in-flight operations at ``generated_at``."""
+
+    generated_at: str
+    activities: list[ActivityEntry]
+    counts: ActivityCounts
+    capacity: dict[str, CapacityEntry]
