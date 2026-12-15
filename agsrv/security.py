@@ -8,12 +8,16 @@ from typing import TYPE_CHECKING, Annotated
 from uuid import uuid4
 
 from fastapi import Header, HTTPException, Request, status
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
 
 from agsrv import agy
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.tmpguard import SCRATCH_DIR
 
 if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
     from agsrv.config import Settings
 
 
@@ -58,6 +62,85 @@ def auth_dependency(
         authorization: Value of the ``Authorization`` header.
     """
     require_auth(request.app.state.settings, authorization)
+
+
+class PreBodyGuardMiddleware:
+    """Authenticate and cap request bodies before any of the body is read.
+
+    FastAPI reads and parses a route's JSON body before it resolves the route's
+    dependencies, so the ``Auth`` dependency alone would let unauthenticated
+    clients make the single worker buffer and parse arbitrarily large bodies.
+    This pure ASGI middleware checks credentials from the headers and enforces
+    ``settings.max_request_bytes`` (declared ``Content-Length`` and streamed
+    bytes) for every request that may carry a body.
+    """
+
+    _BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        """Wrap ``app``.
+
+        Args:
+            app: Downstream ASGI application.
+            settings: Server settings (credentials and body limit).
+        """
+        self.app = app
+        self.settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Handle one ASGI connection.
+
+        Args:
+            scope: ASGI scope.
+            receive: ASGI receive callable.
+            send: ASGI send callable.
+        """
+        if scope["type"] != "http" or scope["method"] not in self._BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        try:
+            require_auth(self.settings, headers.get("authorization"))
+        except HTTPException as exc:
+            await JSONResponse(
+                {"detail": exc.detail}, exc.status_code, headers=exc.headers
+            )(scope, receive, send)
+            return
+        limit = self.settings.max_request_bytes
+        declared = headers.get("content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > limit):
+            await self._too_large(scope, receive, send)
+            return
+        received = 0
+        rejected = False
+
+        async def guarded_receive() -> Message:
+            # The framework turns exceptions raised while reading the body into
+            # a 400, so answer 413 here and hand the app a disconnect instead.
+            nonlocal received, rejected
+            if rejected:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    rejected = True
+                    await self._too_large(scope, receive, send)
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded_send(message: Message) -> None:
+            if not rejected:
+                await send(message)
+
+        await self.app(scope, guarded_receive, guarded_send)
+
+    @staticmethod
+    async def _too_large(scope: Scope, receive: Receive, send: Send) -> None:
+        await JSONResponse(
+            {"detail": "request body too large"},
+            status.HTTP_413_CONTENT_TOO_LARGE,
+        )(scope, receive, send)
 
 
 def resolve_cwd(settings: Settings, cwd: str | None) -> Path:

@@ -38,6 +38,7 @@ from agsrv.schemas import (
     QueryResponse,
 )
 from agsrv.security import (
+    PreBodyGuardMiddleware,
     auth_dependency,
     check_agy_sandbox_cwd,
     check_permission_mode,
@@ -1428,6 +1429,8 @@ def create_app(
         version=VERSION,
         lifespan=_lifespan,
     )
+    # Added first so it runs inside the host check (the last added is outermost).
+    app.add_middleware(PreBodyGuardMiddleware, settings=settings)
     if settings.allow_unauthenticated:
         app.add_middleware(
             TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
