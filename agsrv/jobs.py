@@ -14,7 +14,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-from contextlib import aclosing, asynccontextmanager, closing
+from contextlib import ExitStack, aclosing, asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, cast
 from uuid import uuid4
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from claude_agent_sdk import Message
     from fastapi import FastAPI
 
+    from agsrv.activity import Activity
     from agsrv.config import Settings
     from agsrv.main import _SlotLease  # pyright: ignore[reportPrivateUsage]
 
@@ -619,7 +620,12 @@ class JobManager:
         return cast("asyncio.Semaphore", state.muse_semaphore)
 
     async def _acquire_turn(
-        self, body: AnyRequest, cwd: Path, job_id: str
+        self,
+        body: AnyRequest,
+        cwd: Path,
+        job_id: str,
+        *,
+        activity: Activity | None = None,
     ) -> _SlotLease:
         """Take an agent slot and the workspace lease for a job.
 
@@ -636,6 +642,8 @@ class JobManager:
 
         semaphore = self._semaphore(body)
         while True:
+            if activity is not None:
+                activity.wait("slot")
             await semaphore.acquire()
             # No await between the check and the claim, so no lock is needed.
             if self._workspace_free(cwd):
@@ -643,6 +651,8 @@ class JobManager:
                 return _SlotLease(semaphore)
             semaphore.release()
             async with self.workspace_condition:
+                if activity is not None:
+                    activity.wait("workspace")
                 self.lease_waiting.add(job_id)
                 try:
                     await self.workspace_condition.wait_for(
@@ -779,6 +789,12 @@ class JobManager:
     ) -> None:
         cwd = admitted.path
         lease: _SlotLease | None = None
+        activity_stack = ExitStack()
+        activity = activity_stack.enter_context(
+            self.app.state.activity.track(
+                "job", body.agent, model=body.model, workspace=cwd, job_id=job_id
+            )
+        )
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             timeout = (
                 body.timeout_seconds or self.app.state.settings.max_timeout_seconds
@@ -786,9 +802,10 @@ class JobManager:
             async with asyncio.timeout(timeout):
                 # A job stays queued until it holds both its agent slot and its
                 # workspace, so a busy agent never blocks jobs for idle ones.
-                lease = await self._acquire_turn(body, cwd, job_id)
+                lease = await self._acquire_turn(body, cwd, job_id, activity=activity)
                 if not self._mark_running(job_id):
                     return
+                activity.run()
                 result = await self._execute(body, admitted, lease)
             if result.get("is_error"):
                 self._finish(
@@ -821,6 +838,7 @@ class JobManager:
                 if not lease.claimed:
                     lease.release()
                 await self._release_workspace(cwd)
+            activity_stack.close()
 
     async def stop(self) -> None:
         """Cancel owned jobs and relinquish the exclusive database lock."""
