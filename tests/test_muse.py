@@ -679,9 +679,8 @@ async def test_muse_probe_timeout_and_cancel(monkeypatch: pytest.MonkeyPatch) ->
         return True
 
     monkeypatch.setattr(muse, "probe", _slow)
-    monkeypatch.setattr(main, "MUSE_PROBE_TIMEOUT", 0.01)
-    async with main._muse_slot(app) as lease:  # pyright: ignore[reportPrivateUsage]
-        result = await main._timed_muse_probe(app, lease)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(main, "PROBE_TIMEOUT", 0.01)
+    result = await main._muse_available(app)  # pyright: ignore[reportPrivateUsage]
     assert result is False
     # Cancelled path invalidates with a fresh app after detach releases
     await asyncio.sleep(0.3)
@@ -702,13 +701,12 @@ async def test_muse_probe_timeout_and_cancel(monkeypatch: pytest.MonkeyPatch) ->
         return True
 
     monkeypatch.setattr(muse, "probe", _never)
-    monkeypatch.setattr(main, "MUSE_PROBE_TIMEOUT", 0.5)
-    async with main._muse_slot(app) as lease:  # pyright: ignore[reportPrivateUsage]
-        task = asyncio.create_task(main._timed_muse_probe(app, lease))  # pyright: ignore[reportPrivateUsage]
-        await asyncio.wait_for(started.wait(), timeout=1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    monkeypatch.setattr(main, "PROBE_TIMEOUT", 0.5)
+    task = asyncio.create_task(main._muse_available(app))  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 def test_muse_query_with_disconnect(
@@ -720,7 +718,7 @@ def test_muse_query_with_disconnect(
     app = create_app(
         Settings(api_key="key", workspace_root=tmp_path, muse_enabled=True)
     )
-    # Directly test _await_muse cancellation transfers lease
+    # Directly test _await_detachable cancellation transfers lease
 
     app.state.muse_probe_expires = 0
     was_stored = False
@@ -729,7 +727,7 @@ def test_muse_query_with_disconnect(
         nonlocal was_stored
         async with main._muse_slot(app) as lease:  # pyright: ignore[reportPrivateUsage]
             coro = asyncio.sleep(0.2)
-            task = asyncio.create_task(main._await_muse(coro, lease))  # pyright: ignore[reportPrivateUsage]
+            task = asyncio.create_task(main._await_detachable(coro, lease))  # pyright: ignore[reportPrivateUsage]
             await asyncio.sleep(0.01)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -894,11 +892,13 @@ async def test_muse_disconnect_and_external_cancellation(
     request = MagicMock()
     request.is_disconnected = AsyncMock(return_value=True)
     body = MuseQueryRequest(agent="muse", prompt="hi")
-    response = await main._muse_query_with_disconnect(body, request)  # pyright: ignore[reportPrivateUsage,reportUnknownVariableType]
+    response = await main._with_disconnect(request, main._muse_query(body, request))  # pyright: ignore[reportPrivateUsage,reportUnknownVariableType]
     assert response.status_code == 499  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
     request.is_disconnected = AsyncMock(return_value=False)
     started.clear()
-    task = asyncio.create_task(main._muse_query_with_disconnect(body, request))  # pyright: ignore[reportPrivateUsage]
+    task = asyncio.create_task(
+        main._with_disconnect(request, main._muse_query(body, request))  # pyright: ignore[reportPrivateUsage]
+    )
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1388,7 +1388,7 @@ async def test_queued_query_observes_negative_probe(
         return True
 
     monkeypatch.setattr(muse, "probe", probe)
-    monkeypatch.setattr(main, "MUSE_PROBE_TIMEOUT", 0.01)
+    monkeypatch.setattr(main, "PROBE_TIMEOUT", 0.01)
     request = MagicMock()
     request.app = app
     async with app.state.jobs.workspace(tmp_path):

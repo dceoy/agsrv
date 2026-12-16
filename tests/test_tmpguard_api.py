@@ -388,7 +388,9 @@ async def test_codex_detached_cleanup(
     body = CodexQueryRequest(
         agent="codex", prompt="test", timeout_seconds=0.05 if not disconnect else 10
     )
-    task = asyncio.create_task(main._codex_query_with_disconnect(body, request))  # pyright: ignore[reportPrivateUsage]
+    task = asyncio.create_task(
+        main._with_disconnect(request, main._codex_query(body, request))  # pyright: ignore[reportPrivateUsage]
+    )
     await asyncio.wait_for(started.wait(), 1)
     assert directory is not None
     assert await asyncio.to_thread(directory.exists)
@@ -426,7 +428,7 @@ async def test_codex_task_cancelled_before_start_releases_descriptor() -> None:
         pytest.fail("must not start")  # pragma: no cover
 
     outer = asyncio.create_task(
-        main._await_codex(never(), lease, on_done=lambda: done.append(True))  # pyright: ignore[reportPrivateUsage]
+        main._await_detachable(never(), lease, on_done=lambda: done.append(True))  # pyright: ignore[reportPrivateUsage]
     )
     await asyncio.sleep(0)
     outer.cancel()

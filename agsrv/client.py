@@ -681,6 +681,29 @@ def _execute(
         raise typer.Exit(code=1)
 
 
+def _send(
+    ctx: typer.Context,
+    command: str,
+    method: str,
+    path: str,
+    *,
+    authenticated: bool = True,
+) -> None:
+    """Send one request, print the response, and exit 1 on an HTTP error."""
+
+    def run(resolved: _Context) -> tuple[HttpResponse, bool]:
+        resp = request_json(
+            resolved.base_url,
+            method,
+            path,
+            api_key=resolved.api_key if authenticated else None,
+            timeout=resolved.timeout,
+        )
+        return resp, resp.status < HTTP_ERROR_MIN
+
+    _execute(ctx, command, run)
+
+
 @app.callback()
 def _callback(
     ctx: typer.Context,
@@ -746,65 +769,25 @@ def _callback(
 @app.command("health")
 def cmd_health(ctx: typer.Context) -> None:
     """Check GET /health."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        resp = request_json(
-            resolved.base_url, "GET", "/health", timeout=resolved.timeout
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "health", _run)
+    _send(ctx, "health", "GET", "/health", authenticated=False)
 
 
 @app.command("info")
 def cmd_info(ctx: typer.Context) -> None:
     """Fetch GET /v1/info."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        resp = request_json(
-            resolved.base_url,
-            "GET",
-            "/v1/info",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "info", _run)
+    _send(ctx, "info", "GET", "/v1/info")
 
 
 @app.command("activity")
 def cmd_activity(ctx: typer.Context) -> None:
     """Fetch GET /v1/activity."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        resp = request_json(
-            resolved.base_url,
-            "GET",
-            "/v1/activity",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "activity", _run)
+    _send(ctx, "activity", "GET", "/v1/activity")
 
 
 @app.command("agents")
 def cmd_agents(ctx: typer.Context) -> None:
     """Fetch GET /v1/agents."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        resp = request_json(
-            resolved.base_url,
-            "GET",
-            "/v1/agents",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "agents", _run)
+    _send(ctx, "agents", "GET", "/v1/agents")
 
 
 @app.command("rate-limits")
@@ -813,18 +796,7 @@ def cmd_rate_limits(
     agent: Annotated[Agent, typer.Argument(help="Agent name.")],
 ) -> None:
     """Fetch GET /v1/agents/<agent>/rate-limits."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        resp = request_json(
-            resolved.base_url,
-            "GET",
-            f"/v1/agents/{agent.value}/rate-limits",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "rate-limits", _run)
+    _send(ctx, "rate-limits", "GET", f"/v1/agents/{agent.value}/rate-limits")
 
 
 @app.command("query")
@@ -1106,24 +1078,13 @@ def cmd_jobs(
     ] = None,
 ) -> None:
     """List jobs via GET /v1/jobs."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        params: dict[str, str] = {}
-        if status:
-            params["status"] = status.value
-        if limit is not None:
-            params["limit"] = str(limit)
-        qs = f"?{urlencode(params)}" if params else ""
-        resp = request_json(
-            resolved.base_url,
-            "GET",
-            f"/v1/jobs{qs}",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "jobs", _run)
+    params: dict[str, str] = {}
+    if status:
+        params["status"] = status.value
+    if limit is not None:
+        params["limit"] = str(limit)
+    qs = f"?{urlencode(params)}" if params else ""
+    _send(ctx, "jobs", "GET", f"/v1/jobs{qs}")
 
 
 @app.command("job-status")
@@ -1132,19 +1093,7 @@ def cmd_job_status(
     job_id: Annotated[str, typer.Argument(help="Job identifier.")],
 ) -> None:
     """Fetch GET /v1/jobs/<job_id>."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        encoded = quote(job_id, safe="")
-        resp = request_json(
-            resolved.base_url,
-            "GET",
-            f"/v1/jobs/{encoded}",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "job-status", _run)
+    _send(ctx, "job-status", "GET", f"/v1/jobs/{quote(job_id, safe='')}")
 
 
 @app.command("job-wait")
@@ -1180,16 +1129,4 @@ def cmd_job_cancel(
     job_id: Annotated[str, typer.Argument(help="Job identifier.")],
 ) -> None:
     """Cancel a job via POST /v1/jobs/<job_id>/cancel."""
-
-    def _run(resolved: _Context) -> tuple[HttpResponse, bool]:
-        encoded = quote(job_id, safe="")
-        resp = request_json(
-            resolved.base_url,
-            "POST",
-            f"/v1/jobs/{encoded}/cancel",
-            api_key=resolved.api_key,
-            timeout=resolved.timeout,
-        )
-        return resp, resp.status < HTTP_ERROR_MIN
-
-    _execute(ctx, "job-cancel", _run)
+    _send(ctx, "job-cancel", "POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")

@@ -67,11 +67,8 @@ logger = logging.getLogger(__name__)
 VERSION = _package_version("agsrv")
 DISCONNECT_POLL_INTERVAL = 0.1
 PROBE_TIMEOUT = 10.0
-MUSE_PROBE_TIMEOUT = 10.0
-AGY_PROBE_TTL = 30.0
-AGY_USAGE_TTL = 60.0
-CLAUDE_USAGE_TTL = 60.0
-CODEX_USAGE_TTL = 60.0
+PROBE_TTL = 30.0
+USAGE_TTL = 60.0
 # Read-only utility operations (rate limits, listing probes) run on their own
 # per-agent slot so busy work turns never starve the monitoring that watches them.
 UTILITY_CONCURRENCY = 1
@@ -84,6 +81,28 @@ T = TypeVar("T")
 
 Auth = Depends(auth_dependency)
 IDLE_DETAIL = {"code": "idle_timeout", "message": "agent made no progress"}
+
+
+def _known_unhealthy(app: FastAPI, agent: str) -> bool:
+    """Return whether a still-fresh probe reported the agent unhealthy."""
+    return time.monotonic() < getattr(
+        app.state, f"{agent}_probe_expires"
+    ) and not getattr(app.state, f"{agent}_healthy")
+
+
+def _turn_timeout(settings: Settings, requested: float | None) -> float:
+    """Return the effective turn deadline.
+
+    Raises:
+        HTTPException: If the request exceeds the server maximum.
+    """
+    timeout = requested or settings.max_timeout_seconds
+    if timeout > settings.max_timeout_seconds:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
+        )
+    return timeout
 
 
 async def _prepare(
@@ -114,21 +133,8 @@ async def _prepare(
     # (staging, opening the cwd) would fail with 503.
     check_permission_mode(settings, body.permission_mode)
     check_sandbox_request(settings, body.sandbox, body.permission_mode)
-    timeout = (
-        settings.max_timeout_seconds
-        if body.timeout_seconds is None
-        else body.timeout_seconds
-    )
-    if timeout > settings.max_timeout_seconds:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
-        )
-    if (
-        check_claude_cache
-        and time.monotonic() < request.app.state.claude_probe_expires
-        and not request.app.state.claude_healthy
-    ):
+    timeout = _turn_timeout(settings, body.timeout_seconds)
+    if check_claude_cache and _known_unhealthy(request.app, "claude"):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Claude is disabled or unavailable"
         )
@@ -221,70 +227,75 @@ async def _semaphore_slot(
 
 
 async def _claude_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
-    if time.monotonic() < app.state.claude_probe_expires:
-        return cast("bool", app.state.claude_healthy)
-    async with app.state.claude_probe_lock:
-        if time.monotonic() >= app.state.claude_probe_expires:
-
-            def operation() -> Coroutine[Any, Any, bool]:
-                return claude.probe(app.state.runner, app.state.settings)
-
-            semaphore: asyncio.Semaphore = app.state.claude_utility_semaphore
-            if lease is None and semaphore.locked():
-                # The agents listing must never fail because the utility slot is
-                # busy: serve the last known value, even if expired.
-                return cast("bool", app.state.claude_healthy)
-            if lease is None:
-                await semaphore.acquire()  # immediate: not locked
-                lease = _SlotLease(semaphore)
-                owned = True
-            else:
-                owned = False
-            try:
-                app.state.claude_healthy = await _timed_probe(
-                    app, lease, operation, "claude"
-                )
-            finally:
-                if owned and not lease.claimed:
-                    lease.release()
-            app.state.claude_probe_expires = time.monotonic() + 30
-    return cast("bool", app.state.claude_healthy)
+    return await _available(
+        app,
+        "claude",
+        lambda _: claude.probe(app.state.runner, app.state.settings),
+        lease,
+    )
 
 
 async def _codex_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
     settings: Settings = app.state.settings
-    if not settings.codex_enabled:
-        return False
-    if time.monotonic() < app.state.codex_probe_expires:
-        return cast("bool", app.state.codex_healthy)
-    async with app.state.codex_probe_lock:
-        now = time.monotonic()
-        if now >= app.state.codex_probe_expires:
+    return settings.codex_enabled and await _available(
+        app, "codex", lambda _: codex.probe(settings.codex_bin), lease
+    )
 
-            def operation() -> Coroutine[Any, Any, bool]:
-                return codex.probe(settings.codex_bin)
 
+async def _muse_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
+    settings: Settings = app.state.settings
+    return settings.muse_enabled and await _available(
+        app, "muse", lambda _: muse.probe(settings.muse_bin), lease
+    )
+
+
+async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
+    settings: Settings = app.state.settings
+    return settings.agy_enabled and await _available(
+        app, "agy", lambda held: agy.probe(settings.agy_bin, held), lease
+    )
+
+
+async def _available(
+    app: FastAPI,
+    agent: str,
+    probe: Callable[[_SlotLease], Coroutine[Any, Any, bool]],
+    lease: _SlotLease | None,
+) -> bool:
+    """Return cached readiness, probing when stale.
+
+    The probe runs on ``lease`` when the caller already holds a work slot,
+    otherwise on the agent's utility slot.
+
+    Returns:
+        Whether the agent's last probe passed.
+    """
+    state = app.state
+    if time.monotonic() < getattr(state, f"{agent}_probe_expires"):
+        return cast("bool", getattr(state, f"{agent}_healthy"))
+    async with getattr(state, f"{agent}_probe_lock"):
+        if time.monotonic() >= getattr(state, f"{agent}_probe_expires"):
             if lease is None:
-                semaphore: asyncio.Semaphore = app.state.codex_utility_semaphore
-                if semaphore.locked():
-                    # Listing never fails or waits while the utility slot is busy.
-                    return cast("bool", app.state.codex_healthy)
-                async with _semaphore_slot(semaphore) as acquired:
-                    app.state.codex_healthy = await _timed_probe(
-                        app, acquired, operation, "codex"
-                    )
-            else:
-                app.state.codex_healthy = await _timed_probe(
-                    app, lease, operation, "codex"
+                semaphore: asyncio.Semaphore = getattr(
+                    state, f"{agent}_utility_semaphore"
                 )
-            app.state.codex_probe_expires = time.monotonic() + 30
-    return cast("bool", app.state.codex_healthy)
+                if semaphore.locked():
+                    # Listing never fails or waits while the utility slot is busy:
+                    # serve the last known value, even if expired.
+                    return cast("bool", getattr(state, f"{agent}_healthy"))
+                async with _semaphore_slot(semaphore) as acquired:
+                    healthy = await _timed_probe(app, acquired, probe, agent)
+            else:
+                healthy = await _timed_probe(app, lease, probe, agent)
+            setattr(state, f"{agent}_healthy", healthy)
+            setattr(state, f"{agent}_probe_expires", time.monotonic() + PROBE_TTL)
+    return cast("bool", getattr(state, f"{agent}_healthy"))
 
 
 async def _timed_probe(
     app: FastAPI,
     lease: _SlotLease,
-    operation: Callable[[], Coroutine[Any, Any, bool]],
+    probe: Callable[[_SlotLease], Coroutine[Any, Any, bool]],
     agent: str,
 ) -> bool:
     """Release the caller at the deadline while cleanup retains capacity.
@@ -292,8 +303,8 @@ async def _timed_probe(
     Args:
         app: Application owning the ``<agent>_healthy``/``_probe_expires`` state.
         lease: Slot held for the probe.
-        operation: Factory for the probe coroutine, called once the slot is held.
-        agent: State prefix, ``"claude"`` or ``"codex"``.
+        probe: Factory for the probe coroutine, called with the held slot.
+        agent: State prefix.
 
     Returns:
         The probe result, or false on timeout.
@@ -301,13 +312,13 @@ async def _timed_probe(
     Raises:
         asyncio.CancelledError: If the caller is cancelled.
     """
-    task = asyncio.create_task(operation())
+    task = asyncio.create_task(probe(lease))
     try:
         done, _ = await asyncio.wait({task}, timeout=PROBE_TIMEOUT)
     except asyncio.CancelledError:
-        _detach_probe(task, lease)
+        _detach(task, lease)
         setattr(app.state, f"{agent}_healthy", False)
-        expires = time.monotonic() + 30
+        expires = time.monotonic() + PROBE_TTL
         setattr(app.state, f"{agent}_probe_expires", expires)
 
         def invalidate(_operation: asyncio.Task[bool]) -> None:
@@ -318,11 +329,11 @@ async def _timed_probe(
         raise
     if done:
         return task.result()
-    _detach_probe(task, lease)
+    _detach(task, lease)
     return False
 
 
-def _detach_probe(task: asyncio.Task[Any], lease: _SlotLease) -> None:
+def _detach(task: asyncio.Task[Any], lease: _SlotLease) -> None:
     """Transfer capacity to a cancelled operation until its cleanup finishes."""
     lease.claimed = True
     _pump_tasks.add(task)
@@ -338,7 +349,7 @@ def _detach_probe(task: asyncio.Task[Any], lease: _SlotLease) -> None:
     task.cancel()
 
 
-async def _await_codex(
+async def _await_detachable(
     operation: Coroutine[Any, Any, T],
     lease: _SlotLease,
     on_done: Callable[[], None] | None = None,
@@ -363,22 +374,15 @@ async def _await_codex(
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        _detach_probe(task, lease)
+        _detach(task, lease)
         raise
 
 
-async def _codex_query(  # ruff: ignore[complex-structure]
-    body: CodexQueryRequest, request: Request
-) -> dict[str, Any]:
+async def _codex_query(body: CodexQueryRequest, request: Request) -> dict[str, Any]:
     settings: Settings = request.app.state.settings
     anchors: Anchors = request.app.state.anchors
     cwd = resolve_cwd(settings, body.cwd)
-    timeout = body.timeout_seconds or settings.max_timeout_seconds
-    if timeout > settings.max_timeout_seconds:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
-        )
+    timeout = _turn_timeout(settings, body.timeout_seconds)
     admitted = anchors.admit(cwd, scratch=body.cwd is None)
     handed_off = False
     lease: _SlotLease | None = None
@@ -428,7 +432,7 @@ async def _codex_query(  # ruff: ignore[complex-structure]
                     "Codex is disabled or unavailable",
                 )
             handed_off = True  # the detachable task now owns the descriptor
-            return await _await_codex(execute(), lease, on_done=admitted.close)
+            return await _await_detachable(execute(), lease, on_done=admitted.close)
     except TimeoutError as exc:
         raise HTTPException(
             status.HTTP_504_GATEWAY_TIMEOUT, "agent run timed out"
@@ -452,73 +456,13 @@ async def _codex_query(  # ruff: ignore[complex-structure]
             lease.release()
 
 
-async def _codex_query_with_disconnect(
-    body: CodexQueryRequest, request: Request
-) -> dict[str, Any] | Response:
-    task = cast("asyncio.Task[object]", asyncio.current_task())
-    client_gone = False
-
-    async def watch_disconnect() -> None:
-        nonlocal client_gone
-        while not await request.is_disconnected():  # ruff: ignore[async-busy-wait]
-            await asyncio.sleep(DISCONNECT_POLL_INTERVAL)
-        client_gone = True
-        task.cancel()
-
-    watcher = asyncio.create_task(watch_disconnect())
-    try:
-        return await _codex_query(body, request)
-    except asyncio.CancelledError:
-        if client_gone and task.uncancel() == 0:
-            return Response(status_code=499)
-        raise
-    finally:
-        watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher
-
-
-async def _agy_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
-    """Return cached readiness, running a prompt-free handshake when stale.
-
-    Returns:
-        Whether agy is enabled and its last handshake passed.
-    """
-    settings: Settings = app.state.settings
-    if not settings.agy_enabled:
-        return False
-    if time.monotonic() < app.state.agy_probe_expires:
-        return cast("bool", app.state.agy_healthy)
-    async with app.state.agy_probe_lock:
-        if time.monotonic() >= app.state.agy_probe_expires:
-
-            def operation(held: _SlotLease) -> Callable[[], Coroutine[Any, Any, bool]]:
-                return lambda: agy.probe(settings.agy_bin, held)
-
-            if lease is None:
-                semaphore: asyncio.Semaphore = app.state.agy_utility_semaphore
-                if semaphore.locked():
-                    # Listing never fails or waits while the utility slot is busy.
-                    return cast("bool", app.state.agy_healthy)
-                async with _semaphore_slot(semaphore) as acquired:
-                    app.state.agy_healthy = await _timed_probe(
-                        app, acquired, operation(acquired), "agy"
-                    )
-            else:
-                app.state.agy_healthy = await _timed_probe(
-                    app, lease, operation(lease), "agy"
-                )
-            app.state.agy_probe_expires = time.monotonic() + AGY_PROBE_TTL
-    return cast("bool", app.state.agy_healthy)
-
-
 def _agy_busy() -> HTTPException:
     return HTTPException(
         status.HTTP_429_TOO_MANY_REQUESTS, "agent concurrency limit reached"
     )
 
 
-async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
+async def _agy_query(  # ruff: ignore[complex-structure]
     body: AgyQueryRequest, request: Request
 ) -> dict[str, Any]:
     """Run one agy turn; everything up to the slot is checked before spawn.
@@ -537,16 +481,8 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
     cwd = resolve_cwd(settings, body.cwd)
     if body.sandbox:
         check_agy_sandbox_cwd(cwd)
-    timeout = body.timeout_seconds or settings.max_timeout_seconds
-    if timeout > settings.max_timeout_seconds:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
-        )
-    if not settings.agy_enabled or (
-        time.monotonic() < request.app.state.agy_probe_expires
-        and not request.app.state.agy_healthy
-    ):
+    timeout = _turn_timeout(settings, body.timeout_seconds)
+    if not settings.agy_enabled or _known_unhealthy(request.app, "agy"):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
         )
@@ -592,7 +528,7 @@ async def _agy_query(  # ruff: ignore[complex-structure, too-many-branches]
                 if lease.pinned:
                     raise _agy_busy()  # ruff: ignore[raise-within-try]
                 handed_off = True  # the detachable task now owns the descriptor
-                return await _await_codex(execute(), lease, on_done=admitted.close)
+                return await _await_detachable(execute(), lease, on_done=admitted.close)
     except TimeoutError as exc:
         raise HTTPException(
             status.HTTP_504_GATEWAY_TIMEOUT, "agent run timed out"
@@ -665,108 +601,14 @@ async def _muse_slot(app: FastAPI) -> AsyncGenerator[_SlotLease, None]:
         HTTPException: If capacity is exhausted.
     """
     semaphore: asyncio.Semaphore = app.state.muse_semaphore
-    if semaphore.locked():
-        if not app.state.settings.muse_enabled or (
-            time.monotonic() < app.state.muse_probe_expires
-            and not app.state.muse_healthy
-        ):
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, "Muse is disabled or unavailable"
-            )
+    if semaphore.locked() and (
+        not app.state.settings.muse_enabled or _known_unhealthy(app, "muse")
+    ):
         raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS, "agent concurrency limit reached"
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Muse is disabled or unavailable"
         )
-    await semaphore.acquire()
-    lease = _SlotLease(semaphore)
-    try:
+    async with _semaphore_slot(semaphore) as lease:
         yield lease
-    finally:
-        if not lease.claimed:
-            lease.release()
-
-
-async def _muse_available(app: FastAPI, *, lease: _SlotLease | None = None) -> bool:
-    settings: Settings = app.state.settings
-    if not settings.muse_enabled:
-        return False
-    if time.monotonic() < app.state.muse_probe_expires:
-        return cast("bool", app.state.muse_healthy)
-    async with app.state.muse_probe_lock:
-        now = time.monotonic()
-        if now >= app.state.muse_probe_expires:
-            if lease is None:
-                semaphore: asyncio.Semaphore = app.state.muse_utility_semaphore
-                if semaphore.locked():
-                    # Listing never fails or waits while the utility slot is busy.
-                    return cast("bool", app.state.muse_healthy)
-                async with _semaphore_slot(semaphore) as acquired:
-                    app.state.muse_healthy = await _timed_muse_probe(app, acquired)
-            else:
-                app.state.muse_healthy = await _timed_muse_probe(app, lease)
-            app.state.muse_probe_expires = time.monotonic() + 30
-    return cast("bool", app.state.muse_healthy)
-
-
-async def _timed_muse_probe(app: FastAPI, lease: _SlotLease) -> bool:
-    """Release the caller at the deadline while cleanup retains capacity.
-
-    Returns:
-        The probe result, or false on timeout.
-
-    Raises:
-        asyncio.CancelledError: If the caller is cancelled.
-    """
-    task = asyncio.create_task(muse.probe(app.state.settings.muse_bin))
-    try:
-        done, _ = await asyncio.wait({task}, timeout=MUSE_PROBE_TIMEOUT)
-    except asyncio.CancelledError:
-        _detach_muse(task, lease)
-        app.state.muse_healthy = False
-        expires = time.monotonic() + 30
-        app.state.muse_probe_expires = expires
-
-        def invalidate(_operation: asyncio.Task[bool]) -> None:  # pragma: no cover
-            if app.state.muse_probe_expires == expires:
-                app.state.muse_probe_expires = 0
-
-        task.add_done_callback(invalidate)
-        raise
-    if done:
-        return task.result()
-    _detach_muse(task, lease)
-    return False
-
-
-def _detach_muse(task: asyncio.Task[Any], lease: _SlotLease) -> None:
-    """Transfer capacity to a cancelled operation until its cleanup finishes."""
-    lease.claimed = True
-    _pump_tasks.add(task)
-
-    def finished(operation: asyncio.Task[Any]) -> None:
-        _pump_tasks.discard(operation)
-        lease.release()
-        with suppress(asyncio.CancelledError):
-            operation.exception()
-
-    task.add_done_callback(finished)
-    task.cancel()
-
-
-async def _await_muse(operation: Coroutine[Any, Any, T], lease: _SlotLease) -> T:
-    """Run an operation while allowing its cleanup to outlive the caller.
-
-    Returns:
-        The operation result.
-
-    Raises:
-        asyncio.CancelledError: If the caller is cancelled.
-    """
-    task = asyncio.create_task(operation)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        _detach_muse(task, lease)
-        raise
 
 
 async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
@@ -778,16 +620,8 @@ async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
     cwd = resolve_cwd(settings, body.cwd)
     if body.sandbox:
         check_sandbox_cwd(cwd)
-    timeout = body.timeout_seconds or settings.max_timeout_seconds
-    if timeout > settings.max_timeout_seconds:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"timeout_seconds exceeds server maximum {settings.max_timeout_seconds}",
-        )
-    if not settings.muse_enabled or (
-        time.monotonic() < request.app.state.muse_probe_expires
-        and not request.app.state.muse_healthy
-    ):
+    timeout = _turn_timeout(settings, body.timeout_seconds)
+    if not settings.muse_enabled or _known_unhealthy(request.app, "muse"):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Muse is disabled or unavailable"
         )
@@ -868,32 +702,6 @@ async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
         ) from exc
     finally:
         activity_stack.close()
-
-
-async def _muse_query_with_disconnect(
-    body: MuseQueryRequest, request: Request
-) -> dict[str, Any] | Response:
-    task = cast("asyncio.Task[object]", asyncio.current_task())
-    client_gone = False
-
-    async def watch_disconnect() -> None:
-        nonlocal client_gone
-        while not await request.is_disconnected():  # ruff: ignore[async-busy-wait]
-            await asyncio.sleep(DISCONNECT_POLL_INTERVAL)
-        client_gone = True
-        task.cancel()
-
-    watcher = asyncio.create_task(watch_disconnect())
-    try:
-        return await _muse_query(body, request)
-    except asyncio.CancelledError:  # pragma: no cover
-        if client_gone and task.uncancel() == 0:  # pragma: no cover
-            return Response(status_code=499)  # pragma: no cover
-        raise
-    finally:
-        watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher
 
 
 def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[complex-structure,too-many-statements]
@@ -1070,7 +878,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                     **parse_usage(result.result or ""),
                     "backend": result.model_dump(mode="json"),
                 }
-                app.state.claude_usage_expires = time.monotonic() + CLAUDE_USAGE_TTL
+                app.state.claude_usage_expires = time.monotonic() + USAGE_TTL
                 return cast("dict[str, Any]", app.state.claude_usage)
         except asyncio.CancelledError:
             if client_gone and task.uncancel() == 0:
@@ -1107,10 +915,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
 
     @app.get("/v1/agents/codex/rate-limits", dependencies=[Auth])
     async def rate_limits() -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        if not settings.codex_enabled or (
-            time.monotonic() < app.state.codex_probe_expires
-            and not app.state.codex_healthy
-        ):
+        if not settings.codex_enabled or _known_unhealthy(app, "codex"):
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "Codex is disabled or unavailable"
             )
@@ -1130,11 +935,11 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                             status.HTTP_503_SERVICE_UNAVAILABLE,
                             "Codex is disabled or unavailable",
                         )
-                    usage = await _await_codex(
+                    usage = await _await_detachable(
                         codex.read_rate_limits(settings.codex_bin), lease
                     )
                 app.state.codex_usage = usage
-                app.state.codex_usage_expires = time.monotonic() + CODEX_USAGE_TTL
+                app.state.codex_usage_expires = time.monotonic() + USAGE_TTL
                 return usage
         except TimeoutError as exc:
             raise HTTPException(
@@ -1155,10 +960,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
     )
     async def muse_rate_limits(request: Request) -> dict[str, Any]:  # ruff: ignore[complex-structure]
         settings: Settings = request.app.state.settings
-        if not settings.muse_enabled or (
-            time.monotonic() < app.state.muse_probe_expires
-            and not app.state.muse_healthy
-        ):
+        if not settings.muse_enabled or _known_unhealthy(app, "muse"):
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "Muse is disabled or unavailable"
             )
@@ -1183,7 +985,9 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                             def dispatched() -> None:
                                 nonlocal was_dispatched
                                 was_dispatched = True
-                                app.state.muse_usage_expires = time.monotonic() + 60
+                                app.state.muse_usage_expires = (
+                                    time.monotonic() + USAGE_TTL
+                                )
 
                             try:
                                 raw = await muse.read_usage(
@@ -1203,7 +1007,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                             "backend": empty,
                         }
                         app.state.muse_usage_expires = float("inf")
-                        await _await_muse(refresh(), lease)
+                        await _await_detachable(refresh(), lease)
                         return cast("dict[str, Any]", app.state.muse_usage)
         except TimeoutError as exc:
             raise HTTPException(
@@ -1227,9 +1031,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
     )
     async def agy_rate_limits(request: Request) -> dict[str, Any]:
         settings: Settings = request.app.state.settings
-        if not settings.agy_enabled or (
-            time.monotonic() < app.state.agy_probe_expires and not app.state.agy_healthy
-        ):
+        if not settings.agy_enabled or _known_unhealthy(app, "agy"):
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "agy is disabled or unavailable"
             )
@@ -1263,7 +1065,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                             empty: dict[str, Any] = {}
                             usage = {**agy.parse_usage(empty), "backend": empty}
                         app.state.agy_usage = usage
-                        app.state.agy_usage_expires = time.monotonic() + AGY_USAGE_TTL
+                        app.state.agy_usage_expires = time.monotonic() + USAGE_TTL
                         return cast("dict[str, Any]", app.state.agy_usage)
         except TimeoutError as exc:
             raise HTTPException(
@@ -1321,9 +1123,9 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
             asyncio.CancelledError: If cancellation is not solely due to disconnect.
         """
         if isinstance(body, CodexQueryRequest):
-            return await _codex_query_with_disconnect(body, request)
+            return await _with_disconnect(request, _codex_query(body, request))
         if isinstance(body, MuseQueryRequest):
-            return await _muse_query_with_disconnect(body, request)
+            return await _with_disconnect(request, _muse_query(body, request))
         if isinstance(body, AgyQueryRequest):
             return await _with_disconnect(request, _agy_query(body, request))
         settings: Settings = request.app.state.settings
