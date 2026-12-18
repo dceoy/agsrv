@@ -68,8 +68,6 @@ class ServiceTier(StrEnum):
     DEFAULT = "default"
 
 
-AGENTS = tuple(agent.value for agent in Agent)
-JOB_STATUSES = tuple(status.value for status in JobStatus)
 TERMINAL_STATUSES = frozenset({
     JobStatus.SUCCEEDED.value,
     JobStatus.FAILED.value,
