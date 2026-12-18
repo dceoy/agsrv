@@ -835,9 +835,9 @@ def test_cli_activity(
         path: str,
         *,
         api_key: str | None = None,
-        body: dict[str, object] | None = None,  # ruff: ignore[unused-function-argument]
-        extra_headers: dict[str, str] | None = None,  # ruff: ignore[unused-function-argument]
-        timeout: float = 60.0,  # ruff: ignore[unused-function-argument]
+        body: dict[str, object] | None = None,  # ruff: ignore[unused-function-parameter]
+        extra_headers: dict[str, str] | None = None,  # ruff: ignore[unused-function-parameter]
+        timeout: float = 60.0,  # ruff: ignore[unused-function-parameter]
     ) -> client.HttpResponse:
         """Record the request and return a canned activity payload."""
         calls.append((method, path, api_key))

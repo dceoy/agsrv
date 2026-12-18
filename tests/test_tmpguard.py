@@ -406,7 +406,7 @@ async def test_ancestor_changed_during_wait(
     adm.close()
     assert error.value.status_code == 503
     assert not launched
-    assert not list(tmp_path.rglob(".agsrv-tmp-*"))  # ruff: ignore[blocking-path-method-in-async-function]
+    assert not list(tmp_path.rglob(".agsrv-tmp-*"))  # ruff: ignore[blocking-path-call-in-async-function]
     assert env.listing(env.stage) == []
 
 

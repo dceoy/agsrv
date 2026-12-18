@@ -67,7 +67,7 @@ class AgentRunner(Protocol):
 class SdkAgentRunner:
     """Runner backed by ``claude_agent_sdk.query``."""
 
-    def stream(  # ruff: ignore[no-self-use]  # implements the AgentRunner protocol
+    def stream(  # ruff: ignore[unused-self]  # implements the AgentRunner protocol
         self, prompt: str, options: ClaudeAgentOptions
     ) -> AsyncIterator[Message]:
         """Stream SDK messages for one prompt.
@@ -351,7 +351,7 @@ async def _logged_in(env: dict[str, str], cwd: str | None) -> bool:
             return False
         text = stdout.decode()
         payload: Any = json.loads(text[text.index("{") :])
-    except Exception:  # ruff: ignore[blind-except]
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]
         return False
     finally:
         if process is not None and process.returncode is None:
@@ -395,5 +395,5 @@ async def probe(runner: AgentRunner, settings: Settings) -> bool:
         if result.is_error:
             return False
         return await _logged_in(dict(options.env), str(options.cwd))
-    except Exception:  # ruff: ignore[blind-except]
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]
         return False

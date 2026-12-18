@@ -130,7 +130,7 @@ async def probe(binary: str | None) -> bool:
     try:
         async with client_context(binary):
             return True
-    except Exception:  # ruff: ignore[blind-except]  # any initialization failure means unhealthy
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # any initialization failure means unhealthy
         return False
 
 

@@ -1061,7 +1061,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
                             # response encoder rejects): never cache what the
                             # framework cannot send.
                             _USAGE_RESPONSE.dump_json(usage)
-                        except Exception:  # ruff: ignore[blind-except]  # fail closed
+                        except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # fail closed
                             empty: dict[str, Any] = {}
                             usage = {**agy.parse_usage(empty), "backend": empty}
                         app.state.agy_usage = usage

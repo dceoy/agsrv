@@ -165,7 +165,7 @@ async def probe(binary: str | None) -> bool:
     try:
         client = await _spawn(binary, None)
         return _is_ephemeral(client) and _sandbox_available(client)
-    except Exception:  # ruff: ignore[blind-except]  # any failure means unhealthy
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # any failure means unhealthy
         return False
     finally:
         if client is not None:
@@ -357,7 +357,7 @@ async def read_usage(
     """
     try:
         client = await _spawn(binary, None, experimental=True)
-    except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # unavailable usage fails closed
         return {}
     try:
         if not _is_ephemeral(client) or not _sandbox_available(client):
@@ -366,7 +366,7 @@ async def read_usage(
         try:
             on_dispatch()
             refreshed = dict(await client.request("usage/refresh"))
-        except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # unavailable usage fails closed
             return {}
         if _has_usage(refreshed):
             return refreshed
@@ -374,7 +374,7 @@ async def read_usage(
         # its last-observed usage (no model call) before reporting unavailable.
         try:
             observed = dict(await client.request("usage/read"))
-        except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # unavailable usage fails closed
             return refreshed
         return observed if _has_usage(observed) else refreshed
     finally:

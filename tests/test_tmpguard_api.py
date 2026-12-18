@@ -105,7 +105,7 @@ def test_codex_payload_tmpdir(
 
     async def run(**kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type, unused-async]
         received.append(kwargs["tmpdir"])
-        assert Path(kwargs["tmpdir"]).is_dir()  # ruff: ignore[blocking-path-method-in-async-function]
+        assert Path(kwargs["tmpdir"]).is_dir()  # ruff: ignore[blocking-path-call-in-async-function]
         return {
             "agent": "codex",
             "result": "ok",
@@ -304,7 +304,7 @@ async def test_query_rechecks_after_workspace_wait(
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.02)
             assert not task.done()
-            assert not list(tmp_path.glob(".agsrv-*"))  # ruff: ignore[blocking-path-method-in-async-function]
+            assert not list(tmp_path.glob(".agsrv-*"))  # ruff: ignore[blocking-path-call-in-async-function]
             low = True
         assert (await asyncio.wait_for(task, 1)).status_code == 503
         assert not app.state.jobs.workspaces
@@ -601,7 +601,7 @@ def test_muse_payload_tmpdir(
 
     async def run(**kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type, unused-async]
         received.append(kwargs["tmpdir"])
-        assert Path(kwargs["tmpdir"]).is_dir()  # ruff: ignore[blocking-path-method-in-async-function]
+        assert Path(kwargs["tmpdir"]).is_dir()  # ruff: ignore[blocking-path-call-in-async-function]
         return {
             "agent": "muse",
             "result": "ok",
