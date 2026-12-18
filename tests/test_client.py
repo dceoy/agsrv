@@ -68,7 +68,7 @@ class _StubServer:
 
             def log_message(
                 self,
-                format: str,  # ruff: ignore[builtin-argument-shadowing]
+                format: str,  # ruff: ignore[builtin-parameter-shadowing]
                 *args: object,
             ) -> None:
                 pass

@@ -800,7 +800,7 @@ def cmd_rate_limits(
 
 
 @app.command("query")
-def cmd_query(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def cmd_query(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     ctx: typer.Context,
     agent: Annotated[Agent, typer.Option("--agent", help="Target agent backend.")],
     prompt: Annotated[str | None, typer.Option("--prompt", help="Prompt text.")] = None,
@@ -928,7 +928,7 @@ def cmd_query(  # ruff: ignore[too-many-arguments, too-many-positional-arguments
 
 
 @app.command("job")
-def cmd_job(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def cmd_job(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     ctx: typer.Context,
     agent: Annotated[Agent, typer.Option("--agent", help="Target agent backend.")],
     prompt: Annotated[str | None, typer.Option("--prompt", help="Prompt text.")] = None,

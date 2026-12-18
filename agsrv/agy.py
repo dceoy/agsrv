@@ -470,7 +470,7 @@ class _Peer:
             self._fail(AgyProtocolError("agy closed the ACP stream"))
         except AgyProtocolError as exc:
             self._fail(exc)
-        except Exception as exc:  # ruff: ignore[blind-except]  # never escape the read loop
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]  # never escape the read loop
             error = AgyProtocolError(f"agy ACP stream failed: {type(exc).__name__}")
             error.__cause__ = exc
             self._fail(error)
@@ -888,7 +888,7 @@ async def probe(binary: str, lease: SlotLease | None = None) -> bool:
     """
     try:
         await _probe(binary, lease)
-    except Exception:  # ruff: ignore[blind-except]  # any failure means unhealthy
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # any failure means unhealthy
         return False
     return True
 
@@ -1268,7 +1268,7 @@ async def _reclaim(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
     try:
         process = await asyncio.shield(spawn)
         await _terminate(process, drain=True)
-    except Exception:  # ruff: ignore[blind-except]  # no child was started
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # no child was started
         return
 
 
@@ -1337,7 +1337,7 @@ async def read_usage(binary: str, lease: SlotLease | None = None) -> dict[str, A
             {reclaim}, timeout=RECLAIM_BOUND_FACTOR * TERMINATE_GRACE_SECONDS
         )
         raise
-    except Exception:  # ruff: ignore[blind-except]  # unavailable usage fails closed
+    except Exception:  # ruff: ignore[catch-exception-or-base-exception]  # unavailable usage fails closed
         return {}
     stdout: bytes | None
     try:

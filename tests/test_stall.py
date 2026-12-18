@@ -1,4 +1,4 @@
-# ruff: file-ignore[unused-method-argument, pytest-raises-with-multiple-statements, blocking-path-method-in-async-function, float-equality-comparison, unused-async]
+# ruff: file-ignore[unused-method-parameter, pytest-raises-with-multiple-statements, blocking-path-call-in-async-function, float-equality-comparison, unused-async]
 # pyright: reportUnknownMemberType=false, reportPossiblyUnboundVariable=false, reportArgumentType=false, reportPrivateUsage=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
 """Workspace-lease stalls, idle watchdog, scratch cwd and the job list."""
 
