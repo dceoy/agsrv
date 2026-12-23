@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from dataclasses import dataclass, replace
 from importlib.metadata import version as _package_version
@@ -39,6 +40,7 @@ from agsrv.claude import (
     build_options,
     collect_result,
     json_safe,
+    log_run,
     message_to_dict,
 )
 from agsrv.config import DEFAULT_CLAUDE_SANDBOX_ALLOWED_DOMAINS, Settings
@@ -53,7 +55,7 @@ from agsrv.sandbox import (
     sandbox_env,
     service_home,
 )
-from agsrv.schemas import QueryRequest
+from agsrv.schemas import QueryRequest, QueryResponse
 from agsrv.security import (
     PreBodyGuardMiddleware,
     check_sandbox_cwd,
@@ -947,6 +949,7 @@ def test_build_options(tmp_path: Path) -> None:
     assert options.setting_sources == []
     assert options.extra_args == {"no-session-persistence": None}
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert not options.env["AGSRV_API_KEY"]
     assert options.strict_mcp_config is True
     assert options.max_turns is None
     assert options.resume is None
@@ -2414,3 +2417,27 @@ def test_sandbox_env(tmp_path: Path) -> None:
         "npm_config_cache": str(cache / "npm"),
         "npm_config_store_dir": str(cache / "pnpm-store"),
     }
+
+
+def test_log_run_records_counts_without_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Usage lines carry counts only, never the result or messages."""
+    response = QueryResponse(
+        result="secret result",
+        session_id="s",
+        model="m",
+        subtype="success",
+        is_error=False,
+        num_turns=2,
+        duration_ms=10,
+        duration_api_ms=5,
+        total_cost_usd=0.5,
+        usage={"input_tokens": 3, "cache_read_input_tokens": 7, "output_tokens": 4},
+        stop_reason="end_turn",
+        messages=[{"type": "text", "text": "secret message"}],
+    )
+    with caplog.at_level(logging.INFO, logger="agsrv.usage_log"):
+        log_run(response)
+    assert "input=3 cache_write=None cache_read=7 output=4" in caplog.text
+    assert "secret" not in caplog.text

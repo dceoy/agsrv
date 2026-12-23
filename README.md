@@ -370,9 +370,11 @@ the precise health definitions.
   regardless. The server-side `AGSRV_CLAUDE_ALLOWED_TOOLS` is only a default — any
   key holder can send a different list per request.
 - **The agent can read the server's secrets.** A Claude run inherits the service
-  environment, including `ANTHROPIC_API_KEY`, the Claude login credentials,
-  and `AGSRV_API_KEY` itself. Prompt-injected workspace content can therefore
-  exfiltrate them; do not point the service at untrusted workspaces. The
+  environment, including `ANTHROPIC_API_KEY` and the Claude login credentials.
+  `AGSRV_API_KEY` is blanked in that environment, but this is not isolation: a
+  same-user process can still read it from the server's `/proc` entry or env
+  file. Prompt-injected workspace content can therefore
+  exfiltrate these secrets; do not point the service at untrusted workspaces. The
   default-on sandbox only narrows the Bash path (see below). Muse hosts inherit
   the service environment except for `AGSRV_API_KEY`, `ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, and `CLAUDE_CODE_MESSAGING_TOKEN`.
