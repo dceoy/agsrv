@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import os
 import re
 from contextlib import aclosing, suppress
@@ -43,6 +44,30 @@ if TYPE_CHECKING:
 
     from agsrv.config import Settings
     from agsrv.schemas import QueryRequest
+
+
+usage_logger = logging.getLogger("agsrv.usage_log")
+usage_logger.addHandler(logging.StreamHandler())
+usage_logger.setLevel(logging.INFO)
+
+
+def log_run(response: QueryResponse) -> None:
+    """Log one finished run's counts; never prompts, results or messages."""
+    usage = response.usage or {}
+    usage_logger.info(
+        "claude_run model=%s subtype=%s stop_reason=%s turns=%s duration_ms=%s "
+        "cost_usd=%s input=%s cache_write=%s cache_read=%s output=%s",
+        response.model,
+        response.subtype,
+        response.stop_reason,
+        response.num_turns,
+        response.duration_ms,
+        response.total_cost_usd,
+        usage.get("input_tokens"),
+        usage.get("cache_creation_input_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("output_tokens"),
+    )
 
 
 class AgentExecutionError(Exception):
@@ -237,7 +262,9 @@ def build_options(
         # skills via a skills-only plugin instead (see prepare_skills_plugin).
         "setting_sources": [],
         "extra_args": {"no-session-persistence": None},
-        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+        # The CLI never needs the server's own bearer key. Blank it so a run
+        # does not inherit it (defense in depth, not isolation).
+        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "AGSRV_API_KEY": ""},
         "strict_mcp_config": True,
         "system_prompt": {"type": "preset", "preset": "claude_code"},
     }

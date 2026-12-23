@@ -23,7 +23,12 @@ from fastapi import HTTPException, status
 from pydantic import Field, TypeAdapter, ValidationError
 
 from agsrv import agy, codex, muse
-from agsrv.claude import AgentExecutionError, build_options, collect_result
+from agsrv.claude import (
+    AgentExecutionError,
+    build_options,
+    collect_result,
+    log_run,
+)
 from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
@@ -720,6 +725,7 @@ class JobManager:
                     result = await collect_result(
                         messages, include_messages=body.include_messages
                     )
+                    log_run(result)
             return result.model_dump(mode="json")
         if isinstance(body, CodexQueryRequest):
             if not settings.codex_enabled:

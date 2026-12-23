@@ -23,6 +23,7 @@ from agsrv.claude import (
     SdkAgentRunner,
     build_options,
     collect_result,
+    log_run,
 )
 from agsrv.config import Settings
 from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
@@ -1181,9 +1182,11 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                         idle_guard(settings.turn_idle_seconds, kill_mark=mark),
                         aclosing(cast("AsyncGenerator[Message]", stream)) as messages,
                     ):
-                        return await collect_result(
+                        response = await collect_result(
                             messages, include_messages=body.include_messages
                         )
+                        log_run(response)
+                        return response
         except asyncio.CancelledError:
             if client_gone and task.uncancel() == 0:
                 return Response(status_code=499)
