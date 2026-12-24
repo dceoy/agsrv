@@ -63,11 +63,10 @@ jobs:
       use-osv-scanner: false
       use-trivy: false
       use-semgrep: true
-      # The 1-day cooldown in pyproject.toml and renovate.json is intentional; the rules require 7 days.
+      # The 1-day exclude-newer in pyproject.toml is intentional; the uv cooldown rule requires 7 days.
       semgrep-exclude-cooldown-rules: true
       use-opengrep: true
       opengrep-exclude-rules: |
-        package_managers.renovate.renovate-missing-minimum-release-age.renovate-missing-minimum-release-age
         package_managers.uv.uv-missing-dependency-cooldown.uv-missing-dependency-cooldown
       use-sonarqube: false
   python-test:
