@@ -39,6 +39,7 @@ jobs:
     with:
       package-path: .
       runs-on: ubuntu-slim
+      use-semgrep: false
   shell-lint:
     if: >
       github.event_name == 'push'
@@ -49,6 +50,25 @@ jobs:
     uses: dceoy/gha-for-devops/.github/workflows/shell-lint.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
     with:
       search-path: .
+      use-semgrep: false
+  source-security-scan:
+    if: >
+      github.event_name == 'push'
+      || github.event_name == 'pull_request'
+      || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
+    permissions:
+      contents: read
+    uses: dceoy/gha-for-devops/.github/workflows/source-security-scan.yml@b71522b092e3b203d923a421ac949d629d6cb3b8  # v2.5.1
+    with:
+      use-osv-scanner: false
+      use-trivy: false
+      use-semgrep: true
+      # The 1-day cooldown in pyproject.toml and renovate.json is intentional; the rules require 7 days.
+      semgrep-exclude-cooldown-rules: true
+      use-opengrep: true
+      opengrep-exclude-rules: |
+        package_managers.renovate.renovate-missing-minimum-release-age.renovate-missing-minimum-release-age
+        package_managers.uv.uv-missing-dependency-cooldown.uv-missing-dependency-cooldown
   python-test:
     if: >
       github.event_name == 'push'
@@ -78,6 +98,7 @@ jobs:
     needs:
       - python-lint-and-scan
       - shell-lint
+      - source-security-scan
       - python-test
     uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
     permissions:
