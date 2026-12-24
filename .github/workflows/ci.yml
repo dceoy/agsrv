@@ -69,6 +69,7 @@ jobs:
       opengrep-exclude-rules: |
         package_managers.renovate.renovate-missing-minimum-release-age.renovate-missing-minimum-release-age
         package_managers.uv.uv-missing-dependency-cooldown.uv-missing-dependency-cooldown
+      use-sonarqube: false
   python-test:
     if: >
       github.event_name == 'push'
