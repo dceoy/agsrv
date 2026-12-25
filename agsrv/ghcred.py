@@ -38,8 +38,9 @@ logger = logging.getLogger(__name__)
 CHECK_INTERVAL = 60.0
 # gh waits up to 60 s for its refresh lock and 120 s for the token exchange.
 GH_TIMEOUT = 240.0
-# A token this close to expiry was not refreshed although gh should have done so.
-MIN_REMAINING = timedelta(minutes=2)
+# gh refreshes within ten minutes of expiry, so a token still that close to
+# expiry after a check was not refreshed although gh should have done so.
+MIN_REMAINING = timedelta(minutes=10)
 _TMP_PREFIX = ".hosts-"
 _AUTH_REQUIRED_EXIT = 4  # documented in ``gh help exit-codes``
 _VERIFY = ("api", "--hostname", "github.com", "--method", "GET", "/user", "--silent")
@@ -255,6 +256,10 @@ class GhCredentials:
                 logger.warning(
                     "no host gh credential is configured; launching without one"
                 )
+                # A run admitted without a login must not inherit a file
+                # staged for an earlier run sharing this directory.
+                self._hosts.unlink(missing_ok=True)
+                self._expires = None
                 self._report("unconfigured")
                 return
             if code:

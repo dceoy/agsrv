@@ -192,13 +192,20 @@ async def test_idle_runs_no_checks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["stale", "api-down", "token-down"])
+@pytest.mark.parametrize(
+    ("mode", "expires_in"),
+    [("stale", 60), ("stale", 300), ("api-down", 60), ("token-down", 60)],
+)
 async def test_unconfirmed_credential_fails_closed(
-    gh: Gh, creds: GhCredentials, caplog: pytest.LogCaptureFixture, mode: str
+    gh: Gh,
+    creds: GhCredentials,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    expires_in: int,
 ) -> None:
     """A stale token with exit 0 or a failing gh prevents the launch."""
     gh.mode(mode)
-    gh.login(expires_in=60)
+    gh.login(expires_in=expires_in)
     with pytest.raises(GhCredentialError) as caught:
         async with creds.lease():
             pytest.fail("launched")
@@ -296,16 +303,18 @@ async def test_transient_failure_keeps_valid_file(
 async def test_logout_during_a_run(
     gh: Gh, creds: GhCredentials, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A later launch sees the logout; the running agent keeps its valid file."""
+    """A later launch sees the logout and cannot read the earlier file."""
     async with creds.lease():
+        assert staged(creds) is not None
         gh.mode("logged-out")
         monkeypatch.setattr(ghcred, "CHECK_INTERVAL", 0.01)
         async with creds.lease():
             assert creds.state == "unconfigured"
+            assert staged(creds) is None
             with pytest.raises(GhCredentialError):
                 await creds._ensure_fresh(verify=False)
             assert creds.state == "unconfigured"
-            assert staged(creds) is not None
+            assert staged(creds) is None
 
 
 @pytest.mark.asyncio
