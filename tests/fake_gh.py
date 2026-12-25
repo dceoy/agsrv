@@ -42,6 +42,20 @@ def _no_token() -> int:
     return 1
 
 
+def _verified(mode: str, login: dict[str, object], login_file: Path) -> int:
+    """Answer the API verification with the name of the account it used.
+
+    Returns:
+        Exit code.
+    """
+    if mode == "api-down":
+        return 1
+    sys.stdout.write(f"{login['user']}\n")
+    if mode == "switch-during-verify":  # the next command sees another account
+        login_file.write_text(json.dumps(login | {"user": "bob"}), encoding="utf-8")
+    return 0
+
+
 def main() -> int:
     """Answer the three fixed commands the server is allowed to run.
 
@@ -72,7 +86,7 @@ def main() -> int:
         login |= {"serial": login["serial"] + 1, "expires": time.time() + LIFETIME}
         login_file.write_text(json.dumps(login), encoding="utf-8")
     if verify:
-        return 1 if mode == "api-down" else 0
+        return _verified(mode, login, login_file)
     if mode == "token-down" or ("--user" in sys.argv and sys.argv[-1] != login["user"]):
         sys.stderr.write("SECRET-DETAIL\n")
         return 1

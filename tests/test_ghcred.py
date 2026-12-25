@@ -33,7 +33,16 @@ if TYPE_CHECKING:
     from claude_agent_sdk import ClaudeAgentOptions, Message
 
 HOUR = 3600.0
-VERIFY = ["api", "--hostname", "github.com", "--method", "GET", "/user", "--silent"]
+VERIFY = [
+    "api",
+    "--hostname",
+    "github.com",
+    "--method",
+    "GET",
+    "/user",
+    "--jq",
+    ".login",
+]
 ACCOUNT = ["config", "get", "--host", "github.com", "user"]
 TOKEN = ["auth", "token", "--hostname", "github.com", "--user", "alice"]
 
@@ -349,6 +358,22 @@ async def test_account_switch_during_runs(
     gh.login(expires_in=HOUR, serial=5, user="bob")
     async with creds.lease():  # no run is left, so the new account is staged
         assert "fake-5" in (staged(creds) or "")
+
+
+@pytest.mark.asyncio
+async def test_account_switch_during_first_verification(
+    gh: Gh, creds: GhCredentials
+) -> None:
+    """The first launch never runs as an account that was not verified."""
+    gh.mode("switch-during-verify")
+    with pytest.raises(GhCredentialError, match="differs from the verified one"):
+        async with creds.lease():
+            pytest.fail("launched with an unverified account")
+    assert staged(creds) is None
+    assert not [c for c in gh.calls() if c["argv"][:2] == ["auth", "token"]]
+    async with creds.lease():  # nothing was bound, so bob is verified and used
+        assert staged(creds) is not None
+    assert gh.calls()[-1]["argv"][-2:] == ["--user", "bob"]
 
 
 @pytest.mark.asyncio

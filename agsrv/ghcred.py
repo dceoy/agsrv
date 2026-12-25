@@ -44,7 +44,8 @@ GH_TIMEOUT = 240.0
 MIN_REMAINING = timedelta(minutes=10)
 _TMP_PREFIX = ".hosts-"
 _AUTH_REQUIRED_EXIT = 4  # documented in ``gh help exit-codes``
-_VERIFY = ("api", "--hostname", "github.com", "--method", "GET", "/user", "--silent")
+_USER_API = ("api", "--hostname", "github.com", "--method", "GET", "/user")
+_VERIFY = (*_USER_API, "--jq", ".login")  # prints whom it verified
 _ACCOUNT = ("config", "get", "--host", "github.com", "user")  # the active one
 _TOKEN = ("auth", "token", "--hostname", "github.com")
 _ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]+")
@@ -159,31 +160,32 @@ async def _no_github_login() -> bool:
     return bool(code) and "no oauth token found for github.com" in stderr
 
 
-async def _verify_login() -> bool:
+async def _verify_login() -> str | None:
     """Let gh refresh the active login and confirm it against the API.
 
     Returns:
-        ``False`` if there is no github.com login to verify.
+        The verified account's name, or ``None`` if there is no github.com
+        login to verify.
 
     Raises:
         GhCredentialError: If a login cannot be verified.
         FileNotFoundError: If gh is missing although a configuration exists.
     """
     try:
-        code, _, _ = await _run_gh(*_VERIFY)
+        code, stdout, _ = await _run_gh(*_VERIFY)
     except FileNotFoundError:
         if any(
             (Path(p) / GH_HOSTS_FILE).exists()
             for p in original_config_paths(Path.home())
         ):
             raise
-        return False
+        return None
     if code == _AUTH_REQUIRED_EXIT or (code and await _no_github_login()):
-        return False
+        return None
     if code:
         msg = "verification failed"
         raise GhCredentialError(msg)
-    return True
+    return stdout.strip()
 
 
 def gh_env(directory: Path) -> dict[str, str]:
@@ -289,7 +291,8 @@ class GhCredentials:
             raise error from None
 
     async def _refresh(self, *, verify: bool) -> None:
-        if verify and not await _verify_login():
+        verified = await _verify_login() if verify else None
+        if verify and verified is None:
             logger.warning("no host gh credential is configured; launching without one")
             # A run admitted without a login must not inherit a file staged
             # for an earlier run sharing this directory.
@@ -300,6 +303,10 @@ class GhCredentials:
             self._report("unconfigured")
             return
         account = await self._active_account()
+        # A switch since the verification would stage an unverified account.
+        if verify and account != verified:
+            msg = "the active gh account differs from the verified one"
+            raise GhCredentialError(msg)
         code, stdout, stderr = await _run_gh(*_TOKEN, "--user", account)
         if code:
             msg = "no token available"
