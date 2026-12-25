@@ -105,3 +105,10 @@ def healthy_claude_for_existing_tests(
     """
     if request.node.path.name != "test_claude_probe.py":
         monkeypatch.setattr("agsrv.claude.probe", AsyncMock(return_value=True))
+
+
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
+def no_host_gh(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never run the real ``gh``: by default the host has no gh credential."""
+    if request.node.path.name != "test_ghcred.py":
+        monkeypatch.setattr("agsrv.ghcred._run_gh", AsyncMock(return_value=(4, "", "")))

@@ -286,8 +286,8 @@ Codex requests use `"agent": "codex"` and may set `options.sandbox` to
 to a boolean (default `false`). Set `options.service_tier` to `"fast"` (alias
 `"priority"`), `"flex"`, `"ultrafast"`, or `"default"` (standard routing).
 Omit the tier to use Codex's configured routing. Codex threads are ephemeral,
-approvals are denied, and explicit network access uses the SDK’s low-level
-sandbox policy.
+approvals are denied, and the sandbox mode and network access are applied as a
+Codex permission profile.
 Rate limits come from `account/rateLimits/read`. The Claude rate-limits route
 runs the local `/usage` command and returns normalized windows and the raw text.
 If the output cannot be parsed, it returns `available=false`.
@@ -377,7 +377,8 @@ the precise health definitions.
   exfiltrate these secrets; do not point the service at untrusted workspaces. The
   default-on sandbox only narrows the Bash path (see below). Muse hosts inherit
   the service environment except for `AGSRV_API_KEY`, `ANTHROPIC_API_KEY`,
-  `CLAUDE_CODE_OAUTH_TOKEN`, and `CLAUDE_CODE_MESSAGING_TOKEN`.
+  `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_MESSAGING_TOKEN`, `GH_TOKEN`, and
+  `GITHUB_TOKEN`.
 - **Sandbox opt-outs are disabled by default.** Claude, Muse and agy requests
   with `sandbox: false` (including jobs) are rejected with 403 unless
   `AGSRV_ALLOW_UNSANDBOXED=true` is set explicitly.
@@ -401,8 +402,34 @@ the precise health definitions.
   aware of: only Bash is covered, not
   Read/Edit/Write, Glob/Grep, WebFetch, or MCP. Because `Read` is auto-approved,
   secret files such as the service env file can still be read, and anything
-  readable can be exfiltrated to allow-listed hosts (GitHub). The `gh` token
-  stays readable so push and PR creation work; use a minimal-scope token.
+  readable can be exfiltrated to allow-listed hosts (GitHub). The current `gh`
+  access token stays readable so push and PR creation work (see below); use a
+  minimal-scope login.
+- **GitHub CLI credentials.** If the service user is logged in with `gh`, agents
+  receive the current access token only, never the refresh token. Immediately
+  before every query and job, and every 60 seconds while at least one is
+  running, agsrv lets the host's `gh` refresh its login and writes the access
+  token to a generated configuration in `<AGSRV_JOBS_DB_PATH>.gh/` (directory
+  `0700`, file `0600`, replaced atomically). Agents get `GH_CONFIG_DIR` pointing
+  there, and inherited `GH_TOKEN`/`GITHUB_TOKEN` values are removed. The file is
+  deleted when the last run ends and at startup; an idle server does not check.
+  - A login that cannot be confirmed fresh fails the run before it starts
+    (HTTP 503 or job error `gh_credential_unavailable`), with no fallback. A
+    failed check during a run keeps the staged file until its token expires and
+    is retried.
+  - Without a `gh` login, runs start without a GitHub credential.
+    `gh_credential` in `GET /v1/activity` reports the state.
+  - The login must be stored by `gh auth login` for `github.com`; `GH_TOKEN`,
+    `GITHUB_TOKEN` and `GH_CONFIG_DIR` in the service environment are ignored.
+  - Whether an agent can still read the host's own `gh` configuration
+    (`~/.config/gh`, including symlink targets) depends on the backend:
+
+    | Backend | Host `gh` configuration                                             |
+    | ------- | ------------------------------------------------------------------- |
+    | Claude  | Denied to sandboxed Bash and to the file tools. With `sandbox: false`, Bash can read it |
+    | Codex   | Denied by the permission profile of the turn. MCP servers and hooks from the service user's Codex configuration run outside it |
+    | Muse    | **Not isolated**: ephemeral hosts accept no custom permission profile |
+    | agy     | **Not isolated**: `agy acp` has no option to deny reads              |
 
 - **Workspace confinement.** Request `cwd` is resolved (symlinks included) and
   must stay inside `AGSRV_WORKSPACE_ROOT`. Note this confines the agent's

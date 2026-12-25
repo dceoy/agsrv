@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, NoReturn
 from unittest.mock import AsyncMock, MagicMock
@@ -31,7 +32,6 @@ from agsrv.schemas import CodexQueryRequest
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-    from pathlib import Path
 
 
 class FakeClient:
@@ -104,11 +104,20 @@ async def test_probe_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 @pytest.mark.parametrize("tier", [None, "fast"])
 async def test_run(
-    monkeypatch: pytest.MonkeyPatch, network: bool, sandbox: str, tier: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    network: bool,
+    sandbox: str,
+    tier: str | None,
 ) -> None:
     """Every turn is ephemeral and denies approvals with the requested sandbox."""
     client = FakeClient()
-    monkeypatch.setattr(codex, "make_client", MagicMock(return_value=client))
+    make_client = MagicMock(return_value=client)
+    monkeypatch.setattr(codex, "make_client", make_client)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    original = tmp_path / ".config" / "gh"
+    original.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "absent"))
     item = MagicMock()
     item.model_dump.return_value = {"type": "commandExecution", "command": "pwd"}
     result = SimpleNamespace(
@@ -125,12 +134,6 @@ async def test_run(
     monkeypatch.setattr(
         codex, "AsyncTurnHandle", MagicMock(return_value=SimpleNamespace())
     )
-    thread_turn = AsyncMock()
-    monkeypatch.setattr(
-        codex,
-        "AsyncThread",
-        MagicMock(return_value=SimpleNamespace(turn=thread_turn)),
-    )
     response = await codex.run_codex(
         prompt="hi",
         cwd="/workspace",
@@ -139,13 +142,27 @@ async def test_run(
         sandbox=sandbox,
         network_access=network,
         binary=None,
+        gh_config_dir=Path("/staged"),
         tmpdir="/workspace/.agsrv-tmp-test",
         service_tier=tier,
     )
+    gh_env = {"GH_CONFIG_DIR": "/staged", "GH_TOKEN": "", "GITHUB_TOKEN": ""}
     assert client.thread_start.await_args is not None
     assert client.thread_start.await_args.args[0]["config"] == {
-        "shell_environment_policy": {"set": {"TMPDIR": "/workspace/.agsrv-tmp-test"}}
+        "shell_environment_policy": {
+            "set": {**gh_env, "TMPDIR": "/workspace/.agsrv-tmp-test"}
+        },
+        "permissions": {
+            "agsrv": {
+                "extends": ":read-only" if sandbox == "read-only" else ":workspace",
+                "filesystem": {"/staged": "read", str(original): "deny"},
+                "network": {"enabled": network},
+            }
+        },
     }
+    make_client.assert_called_once_with(None, gh_env)
+    assert client.thread_start.await_args.args[0]["permissions"] == "agsrv"
+    assert "sandbox" not in client.thread_start.await_args.args[0]
     assert response["model"] == "actual"
     assert response["backend"]["commands"] == [
         {"type": "commandExecution", "command": "pwd"}
@@ -156,14 +173,10 @@ async def test_run(
         assert "serviceTier" not in client.thread_start.await_args.args[0]
     else:
         assert client.thread_start.await_args.args[0]["serviceTier"] == tier
-    if network:
-        policy = client._start_turn.call_args.args[2]["sandboxPolicy"]  # pyright: ignore[reportPrivateUsage]
-        assert policy == {
-            "type": "readOnly" if sandbox == "read-only" else "workspaceWrite",
-            "networkAccess": True,
-        }
-    else:
-        assert thread_turn.call_args.kwargs["approval_mode"].value == "deny_all"
+    # A per-turn policy would replace the thread's profile.
+    turn = client._start_turn.call_args.args[2]  # pyright: ignore[reportPrivateUsage]
+    assert "sandboxPolicy" not in turn
+    assert turn["approvalPolicy"] == "never"
 
 
 @pytest.mark.parametrize("network", [False, True])
@@ -211,11 +224,6 @@ def test_terminal_results_endpoint(
 
     handle = SimpleNamespace(id="turn", stream=stream)
     monkeypatch.setattr(codex, "AsyncTurnHandle", MagicMock(return_value=handle))
-    monkeypatch.setattr(
-        codex,
-        "AsyncThread",
-        MagicMock(return_value=SimpleNamespace(turn=AsyncMock(return_value=handle))),
-    )
     app = create_app(Settings(api_key="key", workspace_root=tmp_path))
     response = TestClient(app).post(
         "/v1/query",
@@ -953,6 +961,7 @@ def test_blocked_writer_child_is_killed(
                     sandbox="read-only",
                     network_access=False,
                     binary=str(binary),
+                    gh_config_dir=tmp_path / "staged",
                 )
         assert time.monotonic() - started < 2
         assert initialized.exists()

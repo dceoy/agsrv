@@ -26,6 +26,7 @@ from agsrv.claude import (
     log_run,
 )
 from agsrv.config import Settings
+from agsrv.ghcred import GhCredentials
 from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
 from agsrv.jobs import JobManager
 from agsrv.sandbox import SandboxSetupError, service_home
@@ -409,6 +410,7 @@ async def _codex_query(body: CodexQueryRequest, request: Request) -> dict[str, A
                 request.app.state.jobs.workspace(
                     cwd, wait=settings.workspace_lease_wait_seconds
                 ),
+                request.app.state.gh.lease(),
                 turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 idle_guard(settings.turn_idle_seconds),
             ):
@@ -423,6 +425,7 @@ async def _codex_query(body: CodexQueryRequest, request: Request) -> dict[str, A
                     service_tier=body.options.service_tier,
                     binary=settings.codex_bin,
                     tmpdir=str(tmpdir),
+                    gh_config_dir=settings.gh_config_dir,
                 )
 
         async with asyncio.timeout(timeout):
@@ -505,6 +508,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
                     request.app.state.jobs.workspace(
                         cwd, wait=settings.workspace_lease_wait_seconds
                     ),
+                    request.app.state.gh.lease(),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                     idle_guard(settings.turn_idle_seconds),
                 ):
@@ -515,6 +519,7 @@ async def _agy_query(  # ruff: ignore[complex-structure]
                         model=body.model or settings.agy_model,
                         binary=settings.agy_bin,
                         tmpdir=str(tmpdir),
+                        gh_config_dir=settings.gh_config_dir,
                         sandbox=body.sandbox,
                         lease=lease,
                     )
@@ -651,6 +656,7 @@ async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
                     )
                 activity.run()
                 async with (
+                    request.app.state.gh.lease(),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                     idle_guard(settings.turn_idle_seconds),
                 ):
@@ -661,6 +667,7 @@ async def _muse_query(  # ruff: ignore[complex-structure, too-many-statements]
                         effort=body.effort,
                         binary=settings.muse_bin,
                         tmpdir=str(tmpdir),
+                        gh_config_dir=settings.gh_config_dir,
                         sandbox=body.sandbox,
                     )
 
@@ -768,6 +775,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
             activities=[ActivityEntry.model_validate(e.public()) for e in entries],
             counts=counts,
             capacity=capacity,
+            gh_credential=app.state.gh.state,
         )
 
     @app.get("/v1/agents", dependencies=[Auth])
@@ -1170,6 +1178,7 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
                     request.app.state.jobs.workspace(
                         cwd, wait=settings.workspace_lease_wait_seconds
                     ),
+                    request.app.state.gh.lease(),
                     turn_tmpdir(settings, anchors, admitted) as tmpdir,
                 ):
                     activity.run()
@@ -1232,7 +1241,8 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if app.state.settings.allow_unauthenticated:
         logger.warning("AGSRV_ALLOW_UNAUTHENTICATED is enabled; bind only to loopback")
     app.state.anchors.open()
-    app.state.jobs.start()
+    app.state.jobs.start()  # its lock also guards the staged gh configuration
+    app.state.gh.open()
     try:
         yield
     finally:
@@ -1242,6 +1252,7 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
             if _pump_tasks:
                 await asyncio.gather(*_pump_tasks, return_exceptions=True)
             await agy.shutdown()
+            await app.state.gh.aclose()
         finally:
             await app.state.anchors.aclose()
 
@@ -1360,6 +1371,7 @@ def create_app(
     app.state.agy_usage_expires = 0.0
     app.state.agy_usage = {}
     app.state.activity = Registry()
+    app.state.gh = GhCredentials(settings.gh_config_dir)
     app.state.jobs = JobManager(app)
     _add_meta_routes(app, settings)
     _add_query_routes(app)

@@ -26,9 +26,13 @@ SANDBOX_DENIED_ENV_VARS = (
     "AGSRV_API_KEY",
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    # Agents get a staged gh configuration instead; see ``agsrv.ghcred``.
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
 )
 
 
+GH_HOSTS_FILE = "hosts.yml"
 _CACHE_MODE = 0o700
 
 _SDK_DIR = Path(claude_agent_sdk.__file__).parent
@@ -115,6 +119,12 @@ def _tighten(path: Path) -> None:
             raise SandboxSetupError(msg)
 
 
+def ensure_private_dir(path: Path) -> None:
+    """Create or verify an owned, non-symlink 0o700 directory."""
+    _ensure_dir(path)
+    _tighten(path)
+
+
 def _check_parent_not_writable(parent: Path) -> None:
     """Reject a group/other-writable parent, where the leaf could be replaced.
 
@@ -156,8 +166,7 @@ def _private_dir(path: Path) -> None:
     """Create or verify an owned 0o700 ``path`` under an owned, safe parent."""
     _ensure_dir(path.parent)
     _check_parent_not_writable(path.parent)
-    _ensure_dir(path)
-    _tighten(path)
+    ensure_private_dir(path)
 
 
 def _overlaps(path: Path, root: Path) -> bool:
@@ -357,8 +366,35 @@ def sandbox_cache_dir(home: Path) -> Path:
     return home / ".cache" / "agsrv-sandbox"
 
 
+def original_config_paths(home: Path) -> list[str]:
+    """Return every path of the host's own gh configuration.
+
+    Args:
+        home: Home directory of the server user.
+
+    Returns:
+        Candidate directories, their symlink targets, and the target of a
+        ``hosts.yml`` that is itself a symlink.
+    """
+    directories = [str(home / ".config" / "gh")]
+    if xdg := os.environ.get("XDG_CONFIG_HOME"):
+        directories.append(str(Path(xdg) / "gh"))
+    if configured := os.environ.get("GH_CONFIG_DIR"):
+        directories.append(configured)
+    paths: list[str] = []
+    for directory in directories:
+        hosts = str(Path(directory) / GH_HOSTS_FILE)
+        real = os.path.realpath(directory)
+        paths += [str(Path(directory).absolute()), real]
+        if not Path(os.path.realpath(hosts)).is_relative_to(real):
+            paths.append(os.path.realpath(hosts))
+    return list(dict.fromkeys(paths))
+
+
 def build_sandbox_settings(settings: Settings, home: Path) -> dict[str, Any]:
     """Build the fail-closed CLI ``sandbox`` settings.
+
+    The host's gh configuration is denied; the staged one is read-only.
 
     Args:
         settings: Server settings.
@@ -379,6 +415,7 @@ def build_sandbox_settings(settings: Settings, home: Path) -> dict[str, Any]:
         },
         "filesystem": {
             "allowWrite": [str(sandbox_cache_dir(home))],
+            "denyWrite": [str(settings.gh_config_dir)],
             "denyRead": [
                 str(home / ".ssh"),
                 str(home / ".gnupg"),
@@ -389,9 +426,10 @@ def build_sandbox_settings(settings: Settings, home: Path) -> dict[str, Any]:
                 str(home / "Dropbox"),
                 "/run/user",
                 "/run/dbus",
+                *original_config_paths(home),
             ],
             "allowRead": [
-                str(home / ".config" / "gh"),
+                str(settings.gh_config_dir),
                 str(home / ".config" / "uv"),
             ],
         },

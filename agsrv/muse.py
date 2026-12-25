@@ -22,6 +22,7 @@ from agsrv.sandbox import SANDBOX_DENIED_ENV_VARS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from muse_code.facade.approval import ApprovalFailure
     from muse_code_msp import ApprovalRequestParams
@@ -113,10 +114,13 @@ async def _spawn(
     *,
     sandbox: bool = True,
     experimental: bool = False,
+    gh_config_dir: Path | None = None,
 ) -> MuseClient[Any]:
     env = {k: v for k, v in os.environ.items() if k not in SANDBOX_DENIED_ENV_VARS}
     if tmpdir:
         env["TMPDIR"] = tmpdir
+    if gh_config_dir is not None:
+        env["GH_CONFIG_DIR"] = str(gh_config_dir)
     opts = MuseClientSpawnOptions(
         binary,
         _client_info(),  # pyright: ignore[reportArgumentType]
@@ -215,6 +219,7 @@ async def run_muse(
     model: str | None,
     effort: str | None,
     binary: str | None,
+    gh_config_dir: Path | None = None,
     tmpdir: str | None = None,
     sandbox: bool = True,
 ) -> dict[str, Any]:
@@ -226,6 +231,9 @@ async def run_muse(
         model: Optional requested model.
         effort: Optional reasoning effort.
         binary: Optional Muse binary path.
+        gh_config_dir: Staged gh configuration directory. An ephemeral host
+            accepts no custom permission profile, so the host's own gh
+            configuration stays readable.
         tmpdir: Private per-turn directory exported to the host as ``TMPDIR``.
         sandbox: Keep the host sandbox on (default). ``False`` spawns this
             turn's host with ``--disable-sandbox`` and skips the sandbox
@@ -240,7 +248,9 @@ async def run_muse(
     started = time.monotonic()
     client: MuseClient[Any] | None = None
     try:
-        client = await _spawn(binary, cwd, tmpdir, sandbox=sandbox)
+        client = await _spawn(
+            binary, cwd, tmpdir, sandbox=sandbox, gh_config_dir=gh_config_dir
+        )
         if not _is_ephemeral(client):
             msg = "Muse backend requires ephemeral sessions"
             raise RuntimeError(msg)

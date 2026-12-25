@@ -9,6 +9,7 @@ import logging
 import os
 import re
 from contextlib import aclosing, suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from claude_agent_sdk import (
@@ -25,10 +26,12 @@ from claude_agent_sdk import (
     query,
 )
 
+from agsrv.ghcred import gh_env
 from agsrv.idle import touch
 from agsrv.sandbox import (
     build_sandbox_settings,
     bundled_cli_path,
+    original_config_paths,
     prepare_sandbox_cache,
     prepare_skills_plugin,
     sandbox_env,
@@ -38,7 +41,6 @@ from agsrv.schemas import QueryResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from claude_agent_sdk import Message
 
@@ -229,6 +231,27 @@ def message_to_dict(message: object) -> dict[str, Any]:
     return _generic(message)
 
 
+def gh_deny_rules(settings: Settings, home: Path) -> list[str]:
+    """Keep file tools, which the Bash sandbox does not cover, off gh's login.
+
+    Args:
+        settings: Server settings.
+        home: Home directory of the server user.
+
+    Returns:
+        Deny rules for the host's gh configuration and for writes to the
+        staged one (a leading ``//`` marks an absolute path).
+    """
+    return [
+        f"{tool}(/{path}{suffix})"
+        for tool, path in (
+            *(("Read", path) for path in original_config_paths(home)),
+            ("Edit", str(settings.gh_config_dir)),
+        )
+        for suffix in ("", "/**")
+    ]
+
+
 def build_options(
     request: QueryRequest,
     settings: Settings,
@@ -264,7 +287,14 @@ def build_options(
         "extra_args": {"no-session-persistence": None},
         # The CLI never needs the server's own bearer key. Blank it so a run
         # does not inherit it (defense in depth, not isolation).
-        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "AGSRV_API_KEY": ""},
+        # Inherited gh tokens are blanked too: gh ignores empty ones and uses
+        # the staged configuration.
+        "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "AGSRV_API_KEY": "",
+            **gh_env(settings.gh_config_dir),
+        },
+        "disallowed_tools": gh_deny_rules(settings, home or Path.home()),
         "strict_mcp_config": True,
         "system_prompt": {"type": "preset", "preset": "claude_code"},
     }

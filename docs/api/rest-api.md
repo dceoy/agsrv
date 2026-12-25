@@ -193,8 +193,10 @@ or is null when unavailable.
 
 Codex threads use `ephemeral=true` (D1) and approval policy `never`, with an
 additional handler that declines all approval requests. Rate limits use the
-typed `account/rateLimits/read` request (D2). For network access the adapter
-uses an explicit low-level sandbox policy; otherwise it uses SDK presets (D3).
+typed `account/rateLimits/read` request (D2). Each thread runs under a permission
+profile that extends Codex's built-in `:read-only` or `:workspace` profile with
+the requested network access and denies reads of the host's `gh` configuration
+(D3); a custom `AGSRV_CODEX_BIN` must support permission profiles.
 Set `AGSRV_CODEX_ENABLED` (default `true`), `AGSRV_CODEX_BIN` (optional SDK
 binary override), and `AGSRV_CODEX_MAX_CONCURRENCY` (default `4`). A disabled
 or unavailable backend returns 503 without affecting Claude.
@@ -441,7 +443,8 @@ Returns a snapshot of in-flight operations only (also `agsrv client activity`):
     }
   ],
   "counts": {"sync_query": 1, "job": 0, "total": 1},
-  "capacity": {"claude": {"limit": 4, "in_use": 0}, "codex": {"limit": 4, "in_use": 1}, "muse": {"limit": 4, "in_use": 0}, "agy": {"limit": 4, "in_use": 0}}
+  "capacity": {"claude": {"limit": 4, "in_use": 0}, "codex": {"limit": 4, "in_use": 1}, "muse": {"limit": 4, "in_use": 0}, "agy": {"limit": 4, "in_use": 0}},
+  "gh_credential": "ready"
 }
 ```
 
@@ -454,7 +457,10 @@ results, headers, credentials, and environment values are never exposed.
 `/health`, `/v1/info`, `/v1/agents`, rate limits, `/v1/activity` itself, and
 standalone availability probes are excluded. `capacity.<agent>.in_use` counts
 held agent slots, including detached cleanup after a disconnect; utility
-slots are excluded.
+slots are excluded. `gh_credential` is the state of the staged GitHub CLI
+credential: `idle` (no run), `ready`, `unconfigured` (the host has no `gh`
+login), or `degraded` (the latest check failed; a staged token is kept until it
+expires).
 
 ## Errors
 
@@ -469,7 +475,7 @@ slots are excluded.
 | 422    | Invalid body (empty prompt, unknown/stateful fields, bad ranges)       |
 | 429    | Concurrency or pending-job capacity reached (jobs include Retry-After) |
 | 502    | SDK/CLI failure, or the run ended without a result message             |
-| 503    | `AGSRV_API_KEY` not configured and unauthenticated access not allowed; sandbox prerequisites unavailable; Claude, Codex or Muse disabled/unavailable; or the turn could not be prepared — the disk-space preflight found free space on `/tmp`, the workspace root or the working directory below its threshold; no staging directory is configured for the working directory's mount; the working directory failed acceptance revalidation (a missing component, a symlink, or a substituted directory); or the per-turn directory could not be created (for example an owner-clearing `umask`, or `EXDEV`) |
+| 503    | `AGSRV_API_KEY` not configured and unauthenticated access not allowed; sandbox prerequisites unavailable; Claude, Codex or Muse disabled/unavailable; the host's `gh` login could not be confirmed fresh (`detail.code` is `gh_credential_unavailable`); or the turn could not be prepared — the disk-space preflight found free space on `/tmp`, the workspace root or the working directory below its threshold; no staging directory is configured for the working directory's mount; the working directory failed acceptance revalidation (a missing component, a symlink, or a substituted directory); or the per-turn directory could not be created (for example an owner-clearing `umask`, or `EXDEV`) |
 | 504    | Run exceeded its timeout                                               |
 
 Errors use FastAPI's `{"detail": "..."}` body.

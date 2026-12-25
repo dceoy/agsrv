@@ -265,6 +265,15 @@ class Settings:
                 msg = f"AGSRV_{name.upper()} must be nonnegative"
                 raise ValueError(msg)
 
+    @property
+    def gh_config_dir(self) -> Path:
+        """Directory of the staged gh configuration.
+
+        It sits beside the jobs database, whose lock makes this worker its
+        only owner.
+        """
+        return self.jobs_db_path.with_name(self.jobs_db_path.name + ".gh")
+
     @classmethod
     def from_env(cls) -> Settings:
         """Build settings from ``AGSRV_*`` environment variables.

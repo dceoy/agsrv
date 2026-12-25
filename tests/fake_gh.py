@@ -1,0 +1,59 @@
+"""Scripted stand-in for the host ``gh``; no network and no real credentials.
+
+``FAKE_GH_DIR`` holds the login (``login.json``), the scenario (``mode``) and
+the log of invocations (``calls.jsonl``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("FAKE_GH_DIR", os.devnull))
+REFRESH_LEEWAY = 600
+LIFETIME = 8 * 3600
+STRIPPED = ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "AGSRV_API_KEY")
+
+
+def main() -> int:
+    """Answer the two fixed commands the server is allowed to run.
+
+    Returns:
+        Exit code.
+    """
+    mode = (ROOT / "mode").read_text(encoding="utf-8")
+    verify = sys.argv[1] == "api"
+    with (ROOT / "calls.jsonl").open("a", encoding="utf-8") as calls:
+        leaked = [name for name in STRIPPED if name in os.environ]
+        calls.write(json.dumps({"argv": sys.argv[1:], "leaked": leaked}) + "\n")
+    if mode == "logged-out":
+        sys.stderr.write("please run: gh auth login\n")
+        return 4 if verify else 1
+    if mode == "slow":
+        # Like gh during a token exchange: SIGTERM waits until it is stored.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        (ROOT / "started").touch()
+        while not (ROOT / "release").exists():
+            time.sleep(0.01)
+    login_file = ROOT / "login.json"
+    login = json.loads(login_file.read_text(encoding="utf-8"))
+    if mode != "stale" and login["expires"] - time.time() < REFRESH_LEEWAY:
+        login = {"serial": login["serial"] + 1, "expires": time.time() + LIFETIME}
+        login_file.write_text(json.dumps(login), encoding="utf-8")
+    if verify:
+        return 1 if mode == "api-down" else 0
+    if mode == "token-down":
+        sys.stderr.write("SECRET-DETAIL\n")
+        return 1
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(login["expires"]))
+    sys.stderr.write(f"! This token will expire on {stamp}, or may be revoked\n")
+    sys.stdout.write(f"fake-{login['serial']}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

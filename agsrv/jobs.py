@@ -29,6 +29,7 @@ from agsrv.claude import (
     collect_result,
     log_run,
 )
+from agsrv.ghcred import GhCredentialError
 from agsrv.idle import TURN_MARK_ENV, IdleTimeoutError, idle_guard, new_turn_mark
 from agsrv.sandbox import SandboxSetupError, service_home
 from agsrv.schemas import (
@@ -745,6 +746,7 @@ class JobManager:
                     service_tier=body.options.service_tier,
                     binary=settings.codex_bin,
                     tmpdir=str(tmpdir),
+                    gh_config_dir=settings.gh_config_dir,
                 )
         if isinstance(body, AgyQueryRequest):
             if not settings.agy_enabled:
@@ -761,6 +763,7 @@ class JobManager:
                     model=body.model or settings.agy_model,
                     binary=settings.agy_bin,
                     tmpdir=str(tmpdir),
+                    gh_config_dir=settings.gh_config_dir,
                     sandbox=body.sandbox,
                     lease=lease,
                 )
@@ -778,6 +781,7 @@ class JobManager:
                 effort=body.effort,
                 binary=settings.muse_bin,
                 tmpdir=str(tmpdir),
+                gh_config_dir=settings.gh_config_dir,
                 sandbox=body.sandbox,
             )
 
@@ -809,7 +813,10 @@ class JobManager:
                     activity.wait("probe")
                 else:
                     activity.run()
-                result = await self._execute(body, admitted, lease, activity=activity)
+                async with self.app.state.gh.lease():
+                    result = await self._execute(
+                        body, admitted, lease, activity=activity
+                    )
             if result.get("is_error"):
                 self._finish(
                     job_id, "failed", result, result.get("error_code") or "agent_failed"
@@ -827,6 +834,8 @@ class JobManager:
             self._finish(job_id, "failed", None, "deadline_exceeded")
         except IdleTimeoutError:
             self._finish(job_id, "failed", None, "idle_timeout")
+        except GhCredentialError:
+            self._finish(job_id, "failed", None, "gh_credential_unavailable")
         except SandboxSetupError:
             self._finish(job_id, "failed", None, "sandbox_unavailable")
         except AgentExecutionError:
