@@ -34,7 +34,8 @@ if TYPE_CHECKING:
 
 HOUR = 3600.0
 VERIFY = ["api", "--hostname", "github.com", "--method", "GET", "/user", "--silent"]
-TOKEN = ["auth", "token", "--hostname", "github.com"]
+ACCOUNT = ["config", "get", "--host", "github.com", "user"]
+TOKEN = ["auth", "token", "--hostname", "github.com", "--user", "alice"]
 
 
 class Gh:
@@ -50,9 +51,9 @@ class Gh:
         """Select the scenario."""
         (self.root / "mode").write_text(mode)
 
-    def login(self, *, expires_in: float, serial: int = 1) -> None:
-        """Set the host login to token number ``serial``."""
-        login = {"serial": serial, "expires": time.time() + expires_in}
+    def login(self, *, expires_in: float, serial: int = 1, user: str = "alice") -> None:
+        """Make ``user`` the active account, holding token number ``serial``."""
+        login = {"serial": serial, "expires": time.time() + expires_in, "user": user}
         (self.root / "login.json").write_text(json.dumps(login))
 
     def calls(self, argv: list[str] | None = None) -> list[dict[str, Any]]:
@@ -128,7 +129,8 @@ async def test_near_expiry_launch_and_rotation(
     assert creds.state == "idle"
     assert gh.calls()[0]["argv"] == VERIFY
     assert len(gh.calls(VERIFY)) == 1
-    assert len(gh.calls()) == len(gh.calls(VERIFY)) + len(gh.calls(TOKEN))
+    assert len(gh.calls(ACCOUNT)) == len(gh.calls(TOKEN))
+    assert len(gh.calls()) == len(gh.calls(VERIFY)) + 2 * len(gh.calls(TOKEN))
     assert not any(c["leaked"] for c in gh.calls())
 
 
@@ -315,6 +317,64 @@ async def test_logout_during_a_run(
                 await creds._ensure_fresh(verify=False)
             assert creds.state == "unconfigured"
             assert staged(creds) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("periodic", [False, True])
+async def test_account_switch_during_runs(
+    gh: Gh, creds: GhCredentials, monkeypatch: pytest.MonkeyPatch, periodic: bool
+) -> None:
+    """A run never reads another account than the one staged when it started."""
+    monkeypatch.setattr(ghcred, "CHECK_INTERVAL", 0.01 if periodic else HOUR)
+    async with creds.lease():
+        gh.login(expires_in=HOUR, serial=5, user="bob")
+        if periodic:
+            await until(lambda: creds.state == "degraded")
+            assert staged(creds) is None
+        with pytest.raises(GhCredentialError, match="account changed"):
+            async with creds.lease():
+                pytest.fail("launched")
+        assert staged(creds) is None
+        gh.login(expires_in=HOUR)  # switching back restores the bound account
+        async with creds.lease():
+            assert "fake-1" in (staged(creds) or "")
+    gh.login(expires_in=HOUR, serial=5, user="bob")
+    async with creds.lease():  # no run is left, so the new account is staged
+        assert "fake-5" in (staged(creds) or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("periodic", [False, True])
+async def test_login_during_a_run_without_one(
+    gh: Gh, creds: GhCredentials, monkeypatch: pytest.MonkeyPatch, periodic: bool
+) -> None:
+    """A run started without a login does not gain one while it is active."""
+    monkeypatch.setattr(ghcred, "CHECK_INTERVAL", 0.01 if periodic else HOUR)
+    gh.mode("logged-out")
+    async with creds.lease():
+        gh.mode("ok")
+        if periodic:
+            await asyncio.sleep(0.1)
+            assert staged(creds) is None
+        with pytest.raises(GhCredentialError, match="account changed"):
+            async with creds.lease():
+                pytest.fail("launched")
+        assert staged(creds) is None
+        assert creds.state == "unconfigured"
+    async with creds.lease():
+        assert staged(creds) is not None
+
+
+@pytest.mark.asyncio
+async def test_unknown_active_account_fails_closed(
+    gh: Gh, creds: GhCredentials
+) -> None:
+    """Without an account name the token cannot be tied to an account."""
+    gh.login(expires_in=HOUR, user="")
+    with pytest.raises(GhCredentialError, match="no active account"):
+        async with creds.lease():
+            pytest.fail("launched")
+    assert staged(creds) is None
 
 
 @pytest.mark.asyncio

@@ -417,6 +417,10 @@ the precise health definitions.
     (HTTP 503 or job error `gh_credential_unavailable`), with no fallback. A
     failed check during a run keeps the staged file until its token expires and
     is retried.
+  - Runs share the staged file, so it stays tied to one account until the last
+    of them ends. If the active `gh` account changes, the file is removed and
+    new runs fail with `gh_credential_unavailable` until then. The same applies
+    to a login made while a run started without one is active.
   - Without a `gh` login, runs start without a GitHub credential.
     `gh_credential` in `GET /v1/activity` reports the state.
   - The login must be stored by `gh auth login` for `github.com`; `GH_TOKEN`,

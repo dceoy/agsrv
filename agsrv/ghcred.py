@@ -4,6 +4,7 @@ Only the host ``gh`` may refresh its login: a refresh rotates a refresh token
 that has to be stored on the host. Agents therefore get a generated ``gh``
 configuration directory that holds the current access token and nothing else,
 kept fresh while at least one run holds a lease and emptied when none does.
+The directory is shared, so it serves one account (or none) until then.
 
 Command output is never logged or put into errors: it can contain the token.
 """
@@ -44,7 +45,9 @@ MIN_REMAINING = timedelta(minutes=10)
 _TMP_PREFIX = ".hosts-"
 _AUTH_REQUIRED_EXIT = 4  # documented in ``gh help exit-codes``
 _VERIFY = ("api", "--hostname", "github.com", "--method", "GET", "/user", "--silent")
+_ACCOUNT = ("config", "get", "--host", "github.com", "user")  # the active one
 _TOKEN = ("auth", "token", "--hostname", "github.com")
+_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_.~+/=-]+")
 _EXPIRY_RE = re.compile(r"will expire on (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")
 # ``x-access-token`` is the account name gh itself uses for a bare token.
@@ -78,7 +81,7 @@ def _host_env() -> dict[str, str]:
 
 
 async def _run_gh(*args: str) -> tuple[int, str, str]:
-    """Run one fixed host-side gh command.
+    """Run one host-side gh command.
 
     Returns:
         Exit code, stdout and stderr.
@@ -161,6 +164,9 @@ class GhCredentials:
         self.state = "idle"
         self._hosts = directory / GH_HOSTS_FILE
         self._leases = 0
+        # Whose token the active runs may read: unbound (None), nobody's ("")
+        # or one account's. Reset only when the last run ends.
+        self._account: str | None = None
         self._expires: datetime | None = None
         self._ticker: asyncio.Task[None] | None = None
         # The running check and whether it includes the API verification.
@@ -202,12 +208,13 @@ class GhCredentials:
                     self._ticker = None
                 self._hosts.unlink(missing_ok=True)
                 self._expires = None
+                self._account = None
                 self.state = "idle"
 
     async def _tick(self) -> None:
         while True:
             await asyncio.sleep(CHECK_INTERVAL)
-            if self.state == "unconfigured" and not self._hosts.exists():
+            if not self._account:  # a run without a login must not gain one
                 continue
             with suppress(GhCredentialError):  # recorded in state; retried
                 await self._ensure_fresh(verify=False)
@@ -260,20 +267,43 @@ class GhCredentials:
                 # staged for an earlier run sharing this directory.
                 self._hosts.unlink(missing_ok=True)
                 self._expires = None
+                if self._leases:
+                    self._account = ""
                 self._report("unconfigured")
                 return
             if code:
                 msg = "verification failed"
                 raise GhCredentialError(msg)
-        code, stdout, stderr = await _run_gh(*_TOKEN)
+        account = await self._active_account()
+        code, stdout, stderr = await _run_gh(*_TOKEN, "--user", account)
         if code:
             msg = "no token available"
             raise GhCredentialError(msg)
         token, expires = _parse_token(stdout, stderr)
         if self._leases:
             self._stage(token)
+            self._account = account
             self._expires = expires
             self._report("ready")
+
+    async def _active_account(self) -> str:
+        """Return the active account's name if the active runs may use it.
+
+        Raises:
+            GhCredentialError: If there is none, or the runs hold another one
+                (or none), in which case nothing stays staged.
+        """
+        code, stdout, _ = await _run_gh(*_ACCOUNT)
+        account = stdout.strip()
+        if code or not _ACCOUNT_RE.fullmatch(account):
+            msg = "no active account"
+            raise GhCredentialError(msg)
+        if self._account not in {None, account}:
+            self._hosts.unlink(missing_ok=True)
+            self._expires = None
+            msg = "the gh account changed during active runs"
+            raise GhCredentialError(msg)
+        return account
 
     def _report(self, state: str) -> None:
         """Publish a check's outcome unless every run ended meanwhile."""

@@ -460,7 +460,9 @@ held agent slots, including detached cleanup after a disconnect; utility
 slots are excluded. `gh_credential` is the state of the staged GitHub CLI
 credential: `idle` (no run), `ready`, `unconfigured` (the host has no `gh`
 login), or `degraded` (the latest check failed; a staged token is kept until it
-expires).
+expires, or removed at once if the active `gh` account changed). Active runs
+share one staged file, so another account, or a first login, is staged only
+after they all end; until then new runs are refused.
 
 ## Errors
 
