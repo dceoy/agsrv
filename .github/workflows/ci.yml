@@ -60,7 +60,6 @@ jobs:
       # sast-scan covers the whole repository.
       use-semgrep: false
       use-opengrep: false
-      use-bearer: false
   sast-scan:
     if: >
       github.event_name == 'push'
