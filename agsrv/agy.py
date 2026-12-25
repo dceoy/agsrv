@@ -203,11 +203,14 @@ def real_home() -> Path:
     return home
 
 
-def child_env(tmpdir: str | None) -> dict[str, str]:
+def child_env(tmpdir: str | None, gh_config_dir: Path | None = None) -> dict[str, str]:
     """Build the child environment with the real HOME and no API credentials.
 
     Args:
         tmpdir: Private per-turn directory exported as ``TMPDIR``.
+        gh_config_dir: Staged gh configuration directory. ``agy acp`` has no
+            option to deny reads, so the host's own gh configuration stays
+            readable.
 
     Returns:
         Environment for the ``agy acp`` child.
@@ -216,6 +219,8 @@ def child_env(tmpdir: str | None) -> dict[str, str]:
     env["HOME"] = str(real_home())
     if tmpdir:
         env["TMPDIR"] = tmpdir
+    if gh_config_dir is not None:
+        env["GH_CONFIG_DIR"] = str(gh_config_dir)
     return env
 
 
@@ -557,7 +562,12 @@ class _Peer:
 
 
 async def _spawn(
-    binary: str, cwd: str | None, log_dir: str, *, sandbox: bool
+    binary: str,
+    cwd: str | None,
+    log_dir: str,
+    *,
+    sandbox: bool,
+    gh_config_dir: Path | None = None,
 ) -> asyncio.subprocess.Process:
     log_file = str(Path(log_dir) / LOG_FILE_NAME)
     process = await asyncio.create_subprocess_exec(
@@ -567,7 +577,7 @@ async def _spawn(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         cwd=cwd,
-        env=child_env(log_dir),
+        env=child_env(log_dir, gh_config_dir),
         start_new_session=True,
         limit=STDOUT_LIMIT,
     )
@@ -974,6 +984,7 @@ async def run_agy(  # ruff: ignore[too-many-locals]
     model: str | None,
     binary: str,
     tmpdir: str,
+    gh_config_dir: Path | None = None,
     sandbox: bool = True,
     lease: SlotLease | None = None,
 ) -> dict[str, Any]:
@@ -985,6 +996,7 @@ async def run_agy(  # ruff: ignore[too-many-locals]
         model: Optional requested model.
         binary: ``agy`` executable.
         tmpdir: Private per-turn directory for ``TMPDIR`` and the ACP log.
+        gh_config_dir: Staged gh configuration directory.
         sandbox: Pass ``--sandbox`` to the child (default).
         lease: Slot held for the turn; it follows a child that outlives it.
 
@@ -996,7 +1008,9 @@ async def run_agy(  # ruff: ignore[too-many-locals]
         asyncio.CancelledError: After ``session/cancel`` and cleanup.
     """
     started = time.monotonic()
-    process = await _spawn(binary, cwd, tmpdir, sandbox=sandbox)
+    process = await _spawn(
+        binary, cwd, tmpdir, sandbox=sandbox, gh_config_dir=gh_config_dir
+    )
     peer = _Peer(process)
     try:
         peer.start()

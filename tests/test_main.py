@@ -49,6 +49,7 @@ from agsrv.sandbox import (
     SandboxSetupError,
     build_sandbox_settings,
     bundled_cli_path,
+    original_config_paths,
     prepare_sandbox_cache,
     prepare_skills_plugin,
     sandbox_cache_dir,
@@ -2382,6 +2383,7 @@ def test_build_sandbox_settings(tmp_path: Path) -> None:
         "network": {"allowedDomains": ["github.com"], "allowAllUnixSockets": False},
         "filesystem": {
             "allowWrite": [str(home / ".cache" / "agsrv-sandbox")],
+            "denyWrite": [str(settings.gh_config_dir)],
             "denyRead": [
                 str(home / ".ssh"),
                 str(home / ".gnupg"),
@@ -2392,8 +2394,9 @@ def test_build_sandbox_settings(tmp_path: Path) -> None:
                 str(home / "Dropbox"),
                 "/run/user",
                 "/run/dbus",
+                *original_config_paths(home),
             ],
-            "allowRead": [str(home / ".config" / "gh"), str(home / ".config" / "uv")],
+            "allowRead": [str(settings.gh_config_dir), str(home / ".config" / "uv")],
         },
         "credentials": {
             "envVars": [
@@ -2401,6 +2404,8 @@ def test_build_sandbox_settings(tmp_path: Path) -> None:
                 {"name": "AGSRV_API_KEY", "mode": "deny"},
                 {"name": "CLAUDE_CODE_MESSAGING_TOKEN", "mode": "deny"},
                 {"name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny"},
+                {"name": "GH_TOKEN", "mode": "deny"},
+                {"name": "GITHUB_TOKEN", "mode": "deny"},
             ]
         },
     }

@@ -9,12 +9,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from openai_codex import (
-    ApprovalMode,
     AsyncCodex,
-    AsyncThread,
     AsyncTurnHandle,
     CodexConfig,
-    Sandbox,
 )
 from openai_codex._initialize_metadata import (  # ruff: ignore[import-private-name]
     validate_initialize_metadata,
@@ -26,14 +23,45 @@ from openai_codex.generated.v2_all import (
     TurnStatus,
 )
 
+from agsrv.ghcred import gh_env
 from agsrv.idle import touch
+from agsrv.sandbox import original_config_paths, service_home
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from pathlib import Path
 
     from openai_codex._run import TurnResult  # pyright: ignore[reportPrivateUsage]
-    from openai_codex.generated.v2_all import ReasoningEffort
     from openai_codex.models import JsonObject, Notification
+
+
+PERMISSION_PROFILE = "agsrv"
+
+
+def permission_profile(
+    sandbox: str, *, network_access: bool, gh_config_dir: Path
+) -> dict[str, Any]:
+    """Extend a built-in sandbox profile with the gh credential boundary.
+
+    Legacy sandbox modes cannot deny reads. Absent paths are denied too: a
+    first login during the turn must not make the original readable.
+
+    Args:
+        sandbox: Requested sandbox mode.
+        network_access: Whether sandbox network access is enabled.
+        gh_config_dir: Staged gh configuration directory.
+
+    Returns:
+        Profile that hides the host's gh configuration.
+    """
+    return {
+        "extends": ":read-only" if sandbox == "read-only" else ":workspace",
+        "filesystem": {
+            str(gh_config_dir): "read",
+            **dict.fromkeys(original_config_paths(service_home()), "deny"),
+        },
+        "network": {"enabled": network_access},
+    }
 
 
 def decline_approval(method: str, params: JsonObject | None) -> JsonObject:
@@ -46,22 +74,25 @@ def decline_approval(method: str, params: JsonObject | None) -> JsonObject:
     return {"decision": "decline"}
 
 
-def make_client(binary: str | None) -> AsyncCodex:
+def make_client(binary: str | None, env: dict[str, str] | None = None) -> AsyncCodex:
     """Create a client with a fail-closed approval handler.
 
     Args:
         binary: Optional Codex binary path.
+        env: Overrides for the inherited environment.
 
     Returns:
         An uninitialized SDK client.
     """
-    client = AsyncCodex(CodexConfig(codex_bin=binary))
+    client = AsyncCodex(CodexConfig(codex_bin=binary, env=env))
     client._client._sync._approval_handler = decline_approval  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[private-member-access]
     return client
 
 
 @asynccontextmanager
-async def client_context(binary: str | None) -> AsyncGenerator[AsyncCodex, None]:
+async def client_context(
+    binary: str | None, env: dict[str, str] | None = None
+) -> AsyncGenerator[AsyncCodex, None]:
     """Start the transport separately so a stalled handshake can be closed.
 
     Yields:
@@ -70,7 +101,7 @@ async def client_context(binary: str | None) -> AsyncGenerator[AsyncCodex, None]
     Raises:
         asyncio.CancelledError: If cancelled during cleanup.
     """
-    client = make_client(binary)
+    client = make_client(binary, env)
     sync = client._client._sync  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[private-member-access]
     startup_executor = ThreadPoolExecutor(max_workers=1)
     start = asyncio.get_running_loop().run_in_executor(startup_executor, sync.start)
@@ -209,6 +240,7 @@ async def run_codex(
     sandbox: str,
     network_access: bool,
     binary: str | None,
+    gh_config_dir: Path,
     tmpdir: str | None = None,
     service_tier: str | None = None,
 ) -> dict[str, Any]:
@@ -222,56 +254,53 @@ async def run_codex(
         sandbox: Sandbox mode.
         network_access: Whether sandbox network access is enabled.
         binary: Optional Codex binary path.
+        gh_config_dir: Staged gh configuration directory.
         tmpdir: Private per-turn temporary directory.
         service_tier: Optional service tier for the ephemeral thread.
 
     Returns:
         The collected turn and thread metadata.
     """
-    async with client_context(binary) as client:
+    env = gh_env(gh_config_dir)
+    async with client_context(binary, env) as client:
         started = await client._client.thread_start({  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[private-member-access]
             "cwd": cwd,
             "model": model,
             "ephemeral": True,
-            **(
-                {"config": {"shell_environment_policy": {"set": {"TMPDIR": tmpdir}}}}
-                if tmpdir
-                else {}
-            ),
+            "config": {
+                "shell_environment_policy": {
+                    "set": {**env, **({"TMPDIR": tmpdir} if tmpdir else {})}
+                },
+                "permissions": {
+                    PERMISSION_PROFILE: permission_profile(
+                        sandbox,
+                        network_access=network_access,
+                        gh_config_dir=gh_config_dir,
+                    )
+                },
+            },
             "approvalPolicy": "never",
-            "sandbox": sandbox,
+            "permissions": PERMISSION_PROFILE,
             **({"serviceTier": service_tier} if service_tier is not None else {}),
         })
         thread = started.thread
-        if network_access:
-            policy: dict[str, Any] = {
-                "type": "readOnly" if sandbox == "read-only" else "workspaceWrite",
-                "networkAccess": True,
-            }
-            turn, subscription = await client._client._start_turn(  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[private-member-access]
-                thread.id,
-                prompt,
-                {
-                    "threadId": thread.id,
-                    "input": [{"type": "text", "text": prompt}],
-                    "cwd": cwd,
-                    "approvalPolicy": "never",
-                    "sandboxPolicy": policy,
-                    "effort": effort,
-                },
-                for_handle=True,
-            )
-            handle = AsyncTurnHandle(
-                client, thread.id, turn.turn.id, _subscription=subscription
-            )
-        else:
-            handle = await AsyncThread(client, thread.id).turn(
-                prompt,
-                cwd=cwd,
-                approval_mode=ApprovalMode.deny_all,
-                sandbox=Sandbox(sandbox),
-                effort=cast("ReasoningEffort | None", effort),
-            )
+        # The thread's permission profile applies: a per-turn sandbox policy
+        # would replace it and make the host's gh configuration readable.
+        turn, subscription = await client._client._start_turn(  # pyright: ignore[reportPrivateUsage]  # ruff: ignore[private-member-access]
+            thread.id,
+            prompt,
+            {
+                "threadId": thread.id,
+                "input": [{"type": "text", "text": prompt}],
+                "cwd": cwd,
+                "approvalPolicy": "never",
+                "effort": effort,
+            },
+            for_handle=True,
+        )
+        handle = AsyncTurnHandle(
+            client, thread.id, turn.turn.id, _subscription=subscription
+        )
         result = await collect_turn(handle)
         items = [item.model_dump(mode="json", by_alias=True) for item in result.items]
         commands = [item for item in items if item.get("type") == "commandExecution"]

@@ -1350,9 +1350,9 @@ async def test_lifespan_stops_jobs_and_pumps_before_agy_shutdown(
     app = _app(tmp_path)
     original_stop = app.state.jobs.stop
 
-    async def tracked_stop() -> None:
+    async def tracked_stop(*, release_lock: bool) -> None:
         order.append("jobs.stop")
-        await original_stop()
+        await original_stop(release_lock=release_lock)
 
     monkeypatch.setattr(app.state.jobs, "stop", tracked_stop)
     monkeypatch.setattr(

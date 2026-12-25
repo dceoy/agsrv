@@ -196,3 +196,4 @@ class ActivityResponse(BaseModel):
     activities: list[ActivityEntry]
     counts: ActivityCounts
     capacity: dict[str, CapacityEntry]
+    gh_credential: Literal["idle", "ready", "unconfigured", "degraded"]
