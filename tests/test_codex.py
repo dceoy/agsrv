@@ -155,7 +155,13 @@ async def test_run(
         "permissions": {
             "agsrv": {
                 "extends": ":read-only" if sandbox == "read-only" else ":workspace",
-                "filesystem": {"/staged": "read", str(original): "deny"},
+                "filesystem": {
+                    "/staged": "read",
+                    str(original): "deny",
+                    # Absent at turn start: still denied, so a first login
+                    # during the turn cannot expose the original.
+                    str(tmp_path / "absent" / "gh"): "deny",
+                },
                 "network": {"enabled": network},
             }
         },

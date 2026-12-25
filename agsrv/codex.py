@@ -43,8 +43,8 @@ def permission_profile(
 ) -> dict[str, Any]:
     """Extend a built-in sandbox profile with the gh credential boundary.
 
-    Legacy sandbox modes cannot deny reads. Absent paths are left out because
-    the sandbox may be unable to mask what it cannot mount over.
+    Legacy sandbox modes cannot deny reads. Absent paths are denied too: a
+    first login during the turn must not make the original readable.
 
     Args:
         sandbox: Requested sandbox mode.
@@ -58,11 +58,7 @@ def permission_profile(
         "extends": ":read-only" if sandbox == "read-only" else ":workspace",
         "filesystem": {
             str(gh_config_dir): "read",
-            **{
-                path: "deny"
-                for path in original_config_paths(service_home())
-                if Path(path).exists()
-            },
+            **{path: "deny" for path in original_config_paths(service_home())},
         },
         "network": {"enabled": network_access},
     }
