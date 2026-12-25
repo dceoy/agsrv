@@ -337,6 +337,30 @@ async def test_logout_during_a_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "kept"), [("logged-out", False), ("account-down", True)]
+)
+async def test_periodic_check_tells_logout_from_failed_lookup(
+    gh: Gh,
+    creds: GhCredentials,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    kept: bool,
+) -> None:
+    """With a single run, only a confirmed logout removes the staged file."""
+    monkeypatch.setattr(ghcred, "CHECK_INTERVAL", 0.01)
+    async with creds.lease():
+        before = staged(creds)
+        assert before is not None
+        gh.mode(mode)
+        await until(lambda: creds.state == "degraded")
+        assert staged(creds) == (before if kept else None)
+        gh.mode("ok")  # the run stays bound to the account and recovers
+        await until(lambda: creds.state == "ready")
+        assert staged(creds) == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("periodic", [False, True])
 async def test_account_switch_during_runs(
     gh: Gh, creds: GhCredentials, monkeypatch: pytest.MonkeyPatch, periodic: bool
@@ -498,6 +522,48 @@ def test_startup_removes_leftovers(tmp_path: Path) -> None:
     with TestClient(main.create_app(settings, FakeRunner())):
         assert not list(directory.iterdir())
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("gh")
+async def test_shutdown_keeps_ownership_until_detached_runs_end(tmp_path: Path) -> None:
+    """No second worker can stage a file that a late cleanup would delete."""
+    settings = Settings(
+        api_key="secret",
+        workspace_root=tmp_path / "ws",
+        jobs_db_path=tmp_path / "s" / "db",
+    )
+    (tmp_path / "ws").mkdir()
+    app = main.create_app(settings, FakeRunner())
+    other = main.create_app(settings, FakeRunner())
+    entered, stopped, release = (asyncio.Event() for _ in range(3))
+
+    async def detached() -> None:
+        async with app.state.gh.lease():
+            entered.set()
+            await release.wait()
+
+    async def serve() -> None:
+        async with main._lifespan(app):
+            task = asyncio.create_task(detached())
+            main._pump_tasks.add(task)
+            task.add_done_callback(main._pump_tasks.discard)
+            await entered.wait()
+        stopped.set()
+
+    server = asyncio.create_task(serve())
+    await until(lambda: entered.is_set() and app.state.jobs.stopping)
+    await until(lambda: not app.state.jobs.tasks)
+    await asyncio.sleep(0.05)
+    assert not stopped.is_set()
+    with pytest.raises(RuntimeError, match="owned by another worker"):
+        other.state.jobs.start()
+    assert (settings.gh_config_dir / "hosts.yml").exists()
+    release.set()
+    await server
+    assert not (settings.gh_config_dir / "hosts.yml").exists()
+    other.state.jobs.start()
+    await other.state.jobs.stop()
 
 
 AGENTS = ("claude", "codex", "muse", "agy")

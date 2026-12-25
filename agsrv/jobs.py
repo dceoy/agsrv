@@ -852,8 +852,12 @@ class JobManager:
                 await self._release_workspace(cwd)
             activity_stack.close()
 
-    async def stop(self) -> None:
-        """Cancel owned jobs and relinquish the exclusive database lock."""
+    async def stop(self, *, release_lock: bool = True) -> None:
+        """Cancel owned jobs and relinquish the exclusive database lock.
+
+        Args:
+            release_lock: False keeps the lock until :meth:`release_lock`.
+        """
         self.stopping = True
         try:
             tasks = list(self.tasks.values())
@@ -871,7 +875,12 @@ class JobManager:
                     )
                     db.commit()
         finally:
-            if self._lock_file is not None:
-                self._lock_file.close()
-                self._lock_file = None
+            if release_lock:
+                self.release_lock()
             self.started = False
+
+    def release_lock(self) -> None:
+        """Let another worker own the database."""
+        if self._lock_file is not None:
+            self._lock_file.close()
+            self._lock_file = None

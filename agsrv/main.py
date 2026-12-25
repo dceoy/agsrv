@@ -1248,12 +1248,14 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
     finally:
         try:
             await muse.shutdown()
-            await app.state.jobs.stop()
+            # Detached runs can still hold the staged file, so keep owning it.
+            await app.state.jobs.stop(release_lock=False)
             if _pump_tasks:
                 await asyncio.gather(*_pump_tasks, return_exceptions=True)
             await agy.shutdown()
             await app.state.gh.aclose()
         finally:
+            app.state.jobs.release_lock()
             await app.state.anchors.aclose()
 
 

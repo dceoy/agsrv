@@ -328,6 +328,10 @@ class GhCredentials:
         code, stdout, _ = await _run_gh(*_ACCOUNT)
         account = stdout.strip()
         if code or not _ACCOUNT_RE.fullmatch(account):
+            # A confirmed logout revokes the file; a failed lookup does not.
+            if code and await _no_github_login():
+                self._hosts.unlink(missing_ok=True)
+                self._expires = None
             msg = "no active account"
             raise GhCredentialError(msg)
         if self._account not in {None, account}:

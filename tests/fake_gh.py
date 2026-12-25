@@ -25,7 +25,7 @@ def _active_account(mode: str, login_file: Path) -> int:
     Returns:
         Exit code.
     """
-    if mode in {"logged-out", "other-host"}:
+    if mode in {"logged-out", "other-host", "account-down"}:
         return 1
     login = json.loads(login_file.read_text(encoding="utf-8"))
     sys.stdout.write(f"{login['user']}\n")
@@ -70,10 +70,10 @@ def main() -> int:
     login_file = ROOT / "login.json"
     if sys.argv[1] == "config":
         return _active_account(mode, login_file)
-    if mode == "logged-out":
+    if mode == "logged-out" and verify:
         sys.stderr.write("please run: gh auth login\n")
-        return 4 if verify else 1
-    if mode in {"other-host", "token-lost"}:  # no github.com token; gh exits 1
+        return 4
+    if mode in {"logged-out", "other-host", "token-lost"}:  # no token; gh exits 1
         return _no_token()
     if mode == "slow":
         # Like gh during a token exchange: SIGTERM waits until it is stored.
