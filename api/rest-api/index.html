@@ -325,8 +325,10 @@ turn ID, status and executed commands. The model comes from thread metadata,
 or is null when unavailable.</p>
 <p>Codex threads use <code>ephemeral=true</code> (D1) and approval policy <code>never</code>, with an
 additional handler that declines all approval requests. Rate limits use the
-typed <code>account/rateLimits/read</code> request (D2). For network access the adapter
-uses an explicit low-level sandbox policy; otherwise it uses SDK presets (D3).
+typed <code>account/rateLimits/read</code> request (D2). Each thread runs under a permission
+profile that extends Codex's built-in <code>:read-only</code> or <code>:workspace</code> profile with
+the requested network access and denies reads of the host's <code>gh</code> configuration
+(D3); a custom <code>AGSRV_CODEX_BIN</code> must support permission profiles.
 Set <code>AGSRV_CODEX_ENABLED</code> (default <code>true</code>), <code>AGSRV_CODEX_BIN</code> (optional SDK
 binary override), and <code>AGSRV_CODEX_MAX_CONCURRENCY</code> (default <code>4</code>). A disabled
 or unavailable backend returns 503 without affecting Claude.</p>
@@ -535,8 +537,9 @@ The old SSE stream endpoint is deliberately removed.</p>
 <a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a><span class="w">    </span><span class="p">}</span>
 <a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a><span class="w">  </span><span class="p">],</span>
 <a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="w">  </span><span class="nt">"counts"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"sync_query"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"job"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"total"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">},</span>
-<a id="__codelineno-9-17" name="__codelineno-9-17" href="#__codelineno-9-17"></a><span class="w">  </span><span class="nt">"capacity"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"claude"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span><span class="w"> </span><span class="nt">"codex"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">},</span><span class="w"> </span><span class="nt">"muse"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span><span class="w"> </span><span class="nt">"agy"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">}}</span>
-<a id="__codelineno-9-18" name="__codelineno-9-18" href="#__codelineno-9-18"></a><span class="p">}</span>
+<a id="__codelineno-9-17" name="__codelineno-9-17" href="#__codelineno-9-17"></a><span class="w">  </span><span class="nt">"capacity"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"claude"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span><span class="w"> </span><span class="nt">"codex"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">},</span><span class="w"> </span><span class="nt">"muse"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span><span class="w"> </span><span class="nt">"agy"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="nt">"in_use"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">}},</span>
+<a id="__codelineno-9-18" name="__codelineno-9-18" href="#__codelineno-9-18"></a><span class="w">  </span><span class="nt">"gh_credential"</span><span class="p">:</span><span class="w"> </span><span class="s2">"ready"</span>
+<a id="__codelineno-9-19" name="__codelineno-9-19" href="#__codelineno-9-19"></a><span class="p">}</span>
 </code></pre></div>
 <p><code>kind</code> is <code>sync_query</code> or <code>job</code> (a job is never also counted as a synchronous
 query); <code>agent</code> is <code>claude</code>, <code>codex</code>, <code>muse</code>, or <code>agy</code>. <code>model</code> is the
@@ -547,7 +550,12 @@ results, headers, credentials, and environment values are never exposed.
 <code>/health</code>, <code>/v1/info</code>, <code>/v1/agents</code>, rate limits, <code>/v1/activity</code> itself, and
 standalone availability probes are excluded. <code>capacity.&lt;agent&gt;.in_use</code> counts
 held agent slots, including detached cleanup after a disconnect; utility
-slots are excluded.</p>
+slots are excluded. <code>gh_credential</code> is the state of the staged GitHub CLI
+credential: <code>idle</code> (no run), <code>ready</code>, <code>unconfigured</code> (the host has no <code>gh</code>
+login), or <code>degraded</code> (the latest check failed; a staged token is kept until it
+expires, or removed at once if the active <code>gh</code> account changed). Active runs
+share one staged file, so another account, or a first login, is staged only
+after they all end; until then new runs are refused.</p>
 <h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -595,7 +603,7 @@ slots are excluded.</p>
 </tr>
 <tr>
 <td>503</td>
-<td><code>AGSRV_API_KEY</code> not configured and unauthenticated access not allowed; sandbox prerequisites unavailable; Claude, Codex or Muse disabled/unavailable; or the turn could not be prepared — the disk-space preflight found free space on <code>/tmp</code>, the workspace root or the working directory below its threshold; no staging directory is configured for the working directory's mount; the working directory failed acceptance revalidation (a missing component, a symlink, or a substituted directory); or the per-turn directory could not be created (for example an owner-clearing <code>umask</code>, or <code>EXDEV</code>)</td>
+<td><code>AGSRV_API_KEY</code> not configured and unauthenticated access not allowed; sandbox prerequisites unavailable; Claude, Codex or Muse disabled/unavailable; the host's <code>gh</code> login could not be confirmed fresh (<code>detail.code</code> is <code>gh_credential_unavailable</code>); or the turn could not be prepared — the disk-space preflight found free space on <code>/tmp</code>, the workspace root or the working directory below its threshold; no staging directory is configured for the working directory's mount; the working directory failed acceptance revalidation (a missing component, a symlink, or a substituted directory); or the per-turn directory could not be created (for example an owner-clearing <code>umask</code>, or <code>EXDEV</code>)</td>
 </tr>
 <tr>
 <td>504</td>
