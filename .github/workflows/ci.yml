@@ -35,10 +35,17 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+      security-events: write
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@a48989263e93939544103271a6ec3916277aa0a2  # main, unreleased
     with:
       package-path: .
       runs-on: ubuntu-slim
+      use-osv-scanner: true
+      # sast-scan covers the whole repository.
+      use-semgrep: false
+      use-opengrep: false
+      use-bearer: false
+      use-sonarqube: false
   shell-lint:
     if: >
       github.event_name == 'push'
@@ -46,9 +53,22 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/shell-lint.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+      security-events: write
+    uses: dceoy/gha-for-devops/.github/workflows/shell-lint.yml@a48989263e93939544103271a6ec3916277aa0a2  # main, unreleased
     with:
       search-path: .
+      # sast-scan covers the whole repository.
+      use-semgrep: false
+      use-opengrep: false
+  sast-scan:
+    if: >
+      github.event_name == 'push'
+      || github.event_name == 'pull_request'
+      || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
+    permissions:
+      contents: read
+      security-events: write
+    uses: dceoy/gha-for-devops/.github/workflows/sast-scan.yml@a48989263e93939544103271a6ec3916277aa0a2  # main, unreleased
   python-test:
     if: >
       github.event_name == 'push'
@@ -56,7 +76,7 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@a48989263e93939544103271a6ec3916277aa0a2  # main, unreleased
     with:
       package-path: .
       runs-on: ubuntu-slim
@@ -66,7 +86,7 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'docs-deploy')
     permissions:
       contents: write
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-mkdocs-gh-deploy.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-mkdocs-gh-deploy.yml@a48989263e93939544103271a6ec3916277aa0a2  # main, unreleased
     with:
       package-path: .
       runs-on: ubuntu-slim
@@ -78,8 +98,9 @@ jobs:
     needs:
       - python-lint-and-scan
       - shell-lint
+      - sast-scan
       - python-test
-    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@a48989263e93939544103271a6ec3916277aa0a2  # main, unreleased
     permissions:
       contents: write
       pull-requests: write
