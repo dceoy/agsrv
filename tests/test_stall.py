@@ -23,6 +23,7 @@ from agsrv.config import Settings
 from agsrv.idle import (
     TURN_MARK_ENV,
     IdleTimeoutError,
+    _kill_turn,
     _turn_pids,
     idle_guard,
     new_turn_mark,
@@ -188,9 +189,52 @@ def _gone(pid: int) -> bool:
     return text.rsplit(")", 1)[1].split()[0] == "Z"
 
 
+def _unmarked(pid: int, mark: str) -> bool:
+    """Whether ``pid`` exists and its environment no longer carries ``mark``."""
+    needle = f"{TURN_MARK_ENV}={mark}".encode()
+    try:
+        entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return needle not in entries
+
+
 async def _spawn(mark: str | None, cwd: str, *argv: str) -> asyncio.subprocess.Process:
     env = {**os.environ, **({TURN_MARK_ENV: mark} if mark else {})}
     return await asyncio.create_subprocess_exec(*argv, cwd=cwd, env=env)
+
+
+async def _spawn_unmarked_descendant(
+    mark: str, cwd: str
+) -> tuple[asyncio.subprocess.Process, int]:
+    """Spawn a marked shell whose grandchild has exec'd without the mark.
+
+    Returns:
+        The shell process and the unmarked grandchild's pid.
+    """
+    ready = Path(cwd) / "child.pid"
+    process = await _spawn(
+        mark,
+        cwd,
+        "sh",
+        "-c",
+        "env -i /bin/sleep 60 & echo $! > child.pid; wait",
+    )
+    grandchild: int | None = None
+    for _ in range(200):
+        try:
+            grandchild = int(ready.read_text())
+        except (OSError, ValueError):
+            grandchild = None
+        if grandchild is not None and _unmarked(grandchild, mark):
+            break
+        await asyncio.sleep(0.005)
+    else:
+        process.kill()
+        await process.wait()
+        pytest.fail("unmarked grandchild never became ready")
+    assert grandchild is not None
+    return process, grandchild
 
 
 @pytest.mark.asyncio
@@ -200,6 +244,7 @@ async def test_idle_guard_kills_only_the_turns_process_tree(tmp_path: Path) -> N
     root = str(tmp_path.resolve())
     bystander = await _spawn(None, root, "sleep", "60")  # e.g. the health probe
     process: asyncio.subprocess.Process | None = None
+    grandchild: int | None = None
     with pytest.raises(IdleTimeoutError):
         async with idle_guard(0.3, kill_mark=mark):
             process = await _spawn(
@@ -209,11 +254,53 @@ async def test_idle_guard_kills_only_the_turns_process_tree(tmp_path: Path) -> N
                 "-c",
                 "env -i /bin/sleep 60 & echo $! > child.pid; wait",
             )
+            # Keep the guard alive until the grandchild's cleared environment
+            # proves it exec'd past the inherited mark; only descendant
+            # expansion can then select it.
+            for _ in range(200):
+                try:
+                    grandchild = int((tmp_path / "child.pid").read_text())
+                except (OSError, ValueError):
+                    grandchild = None
+                if grandchild is not None and _unmarked(grandchild, mark):
+                    break
+                touch()
+                await asyncio.sleep(0.005)
+            else:
+                pytest.fail("unmarked grandchild never became ready")
             await asyncio.sleep(5)
     assert process is not None
     await asyncio.wait_for(process.wait(), 5)
     assert process.returncode == -9
-    grandchild = int((tmp_path / "child.pid").read_text())
+    assert grandchild is not None
+    for _ in range(100):
+        if _gone(grandchild):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("grandchild survived")
+    assert bystander.returncode is None
+    bystander.kill()
+    await bystander.wait()
+
+
+@pytest.mark.asyncio
+async def test_turn_pids_selects_synchronized_unmarked_descendant(
+    tmp_path: Path,
+) -> None:
+    """Descendant expansion and killing select only the synchronized tree."""
+    mark = new_turn_mark()
+    root = str(tmp_path.resolve())
+    bystander = await _spawn(None, root, "sleep", "60")  # e.g. the health probe
+    process, grandchild = await _spawn_unmarked_descendant(mark, root)
+    assert _unmarked(grandchild, mark)
+    found = _turn_pids(mark)
+    assert process.pid in found
+    assert grandchild in found
+    assert bystander.pid not in found
+    _kill_turn(mark)
+    await asyncio.wait_for(process.wait(), 5)
+    assert process.returncode == -9
     for _ in range(100):
         if _gone(grandchild):
             break
