@@ -1,7 +1,13 @@
 ---
 name: Release
 on:
-  workflow_dispatch:
+  workflow_dispatch:  # checkov:skip=CKV_GHA_7:workflow_dispatch inputs are required for manual runs
+    inputs:
+      skip-ci-check:
+        required: false
+        type: boolean
+        description: Skip the successful push CI check (e.g., when main HEAD was auto-merged by Dependabot)
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -24,6 +30,7 @@ jobs:
     with:
       mode: prepare
       package-path: .
+      skip-ci-check: ${{ inputs.skip-ci-check }}
   publish-to-pypi:
     needs: prepare
     if: needs.prepare.outputs.release-tag != ''
