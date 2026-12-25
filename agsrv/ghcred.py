@@ -235,7 +235,7 @@ class GhCredentials:
             )
             if self._expires is not None and self._expires <= datetime.now(UTC):
                 self._hosts.unlink(missing_ok=True)
-            logger.warning("gh credential check failed: %s", error.reason)
+            logger.warning("gh freshness check failed: %s", error.reason)
             if self.state != "unconfigured":
                 self._report("degraded")
             raise error from None
