@@ -25,11 +25,21 @@ def _active_account(mode: str, login_file: Path) -> int:
     Returns:
         Exit code.
     """
-    if mode == "logged-out":
+    if mode in {"logged-out", "other-host"}:
         return 1
     login = json.loads(login_file.read_text(encoding="utf-8"))
     sys.stdout.write(f"{login['user']}\n")
     return 0
+
+
+def _no_token() -> int:
+    """Answer like gh without a github.com token.
+
+    Returns:
+        Exit code.
+    """
+    sys.stderr.write("no oauth token found for github.com\n")
+    return 1
 
 
 def main() -> int:
@@ -43,12 +53,14 @@ def main() -> int:
     with (ROOT / "calls.jsonl").open("a", encoding="utf-8") as calls:
         leaked = [name for name in STRIPPED if name in os.environ]
         calls.write(json.dumps({"argv": sys.argv[1:], "leaked": leaked}) + "\n")
-    if mode == "logged-out":
-        sys.stderr.write("please run: gh auth login\n")
-        return 4 if verify else 1
     login_file = ROOT / "login.json"
     if sys.argv[1] == "config":
         return _active_account(mode, login_file)
+    if mode == "logged-out":
+        sys.stderr.write("please run: gh auth login\n")
+        return 4 if verify else 1
+    if mode in {"other-host", "token-lost"}:  # no github.com token; gh exits 1
+        return _no_token()
     if mode == "slow":
         # Like gh during a token exchange: SIGTERM waits until it is stored.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -61,10 +73,8 @@ def main() -> int:
         login_file.write_text(json.dumps(login), encoding="utf-8")
     if verify:
         return 1 if mode == "api-down" else 0
-    if mode == "token-down":
+    if mode == "token-down" or ("--user" in sys.argv and sys.argv[-1] != login["user"]):
         sys.stderr.write("SECRET-DETAIL\n")
-        return 1
-    if "--user" in sys.argv and sys.argv[-1] != login["user"]:
         return 1
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(login["expires"]))
     sys.stderr.write(f"! This token will expire on {stamp}, or may be revoked\n")

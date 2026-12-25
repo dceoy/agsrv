@@ -421,9 +421,10 @@ the precise health definitions.
     of them ends. If the active `gh` account changes, the file is removed and
     new runs fail with `gh_credential_unavailable` until then. The same applies
     to a login made while a run started without one is active.
-  - Without a `gh` login, runs start without a GitHub credential.
+  - Without a `github.com` login, runs start without a GitHub credential.
     `gh_credential` in `GET /v1/activity` reports the state.
-  - The login must be stored by `gh auth login` for `github.com`; `GH_TOKEN`,
+  - The login must be stored by `gh auth login` for `github.com` (`gh` 2.40.0
+    or later); `GH_TOKEN`,
     `GITHUB_TOKEN` and `GH_CONFIG_DIR` in the service environment are ignored.
   - Whether an agent can still read the host's own `gh` configuration
     (`~/.config/gh`, including symlink targets) depends on the backend:

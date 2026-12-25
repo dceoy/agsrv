@@ -196,7 +196,13 @@ async def test_idle_runs_no_checks(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "expires_in"),
-    [("stale", 60), ("stale", 300), ("api-down", 60), ("token-down", 60)],
+    [
+        ("stale", 60),
+        ("stale", 300),
+        ("api-down", 60),
+        ("token-down", 60),
+        ("token-lost", 60),
+    ],
 )
 async def test_unconfirmed_credential_fails_closed(
     gh: Gh,
@@ -240,15 +246,17 @@ def test_non_expiring_token() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["logged-out", "other-host"])
 async def test_no_credential_launches_without_one(
     gh: Gh,
     creds: GhCredentials,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    mode: str,
 ) -> None:
-    """A host that never logged in runs agents without a staged file."""
+    """A host without a github.com login runs agents without a staged file."""
     monkeypatch.setattr(ghcred, "CHECK_INTERVAL", 0.01)
-    gh.mode("logged-out")
+    gh.mode(mode)
     async with creds.lease():
         assert creds.state == "unconfigured"
         assert staged(creds) is None

@@ -146,6 +146,46 @@ def _parse_token(stdout: str, stderr: str) -> tuple[str, datetime | None]:
     return token, expires
 
 
+async def _no_github_login() -> bool:
+    """Tell whether only other hosts have a login, for which gh does not exit 4.
+
+    Returns:
+        Whether github.com has neither an account nor a token.
+    """
+    code, _, _ = await _run_gh(*_ACCOUNT)
+    if not code:
+        return False
+    code, _, stderr = await _run_gh(*_TOKEN)
+    return bool(code) and "no oauth token found for github.com" in stderr
+
+
+async def _verify_login() -> bool:
+    """Let gh refresh the active login and confirm it against the API.
+
+    Returns:
+        ``False`` if there is no github.com login to verify.
+
+    Raises:
+        GhCredentialError: If a login cannot be verified.
+        FileNotFoundError: If gh is missing although a configuration exists.
+    """
+    try:
+        code, _, _ = await _run_gh(*_VERIFY)
+    except FileNotFoundError:
+        if any(
+            (Path(p) / GH_HOSTS_FILE).exists()
+            for p in original_config_paths(Path.home())
+        ):
+            raise
+        return False
+    if code == _AUTH_REQUIRED_EXIT or (code and await _no_github_login()):
+        return False
+    if code:
+        msg = "verification failed"
+        raise GhCredentialError(msg)
+    return True
+
+
 def gh_env(directory: Path) -> dict[str, str]:
     """Return overrides pointing gh at ``directory`` with no inherited token.
 
@@ -249,31 +289,16 @@ class GhCredentials:
             raise error from None
 
     async def _refresh(self, *, verify: bool) -> None:
-        if verify:
-            try:
-                code, _, _ = await _run_gh(*_VERIFY)
-            except FileNotFoundError:
-                if any(
-                    (Path(p) / GH_HOSTS_FILE).exists()
-                    for p in original_config_paths(Path.home())
-                ):
-                    raise
-                code = _AUTH_REQUIRED_EXIT
-            if code == _AUTH_REQUIRED_EXIT:
-                logger.warning(
-                    "no host gh credential is configured; launching without one"
-                )
-                # A run admitted without a login must not inherit a file
-                # staged for an earlier run sharing this directory.
-                self._hosts.unlink(missing_ok=True)
-                self._expires = None
-                if self._leases:
-                    self._account = ""
-                self._report("unconfigured")
-                return
-            if code:
-                msg = "verification failed"
-                raise GhCredentialError(msg)
+        if verify and not await _verify_login():
+            logger.warning("no host gh credential is configured; launching without one")
+            # A run admitted without a login must not inherit a file staged
+            # for an earlier run sharing this directory.
+            self._hosts.unlink(missing_ok=True)
+            self._expires = None
+            if self._leases:
+                self._account = ""
+            self._report("unconfigured")
+            return
         account = await self._active_account()
         code, stdout, stderr = await _run_gh(*_TOKEN, "--user", account)
         if code:
