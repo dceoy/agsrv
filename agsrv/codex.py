@@ -6,7 +6,6 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from openai_codex import (
@@ -30,6 +29,7 @@ from agsrv.sandbox import original_config_paths, service_home
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from pathlib import Path
 
     from openai_codex._run import TurnResult  # pyright: ignore[reportPrivateUsage]
     from openai_codex.models import JsonObject, Notification
@@ -58,7 +58,7 @@ def permission_profile(
         "extends": ":read-only" if sandbox == "read-only" else ":workspace",
         "filesystem": {
             str(gh_config_dir): "read",
-            **{path: "deny" for path in original_config_paths(service_home())},
+            **dict.fromkeys(original_config_paths(service_home()), "deny"),
         },
         "network": {"enabled": network_access},
     }
