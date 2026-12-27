@@ -35,7 +35,9 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+      security-events: write
+      pull-requests: write
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-lint-and-scan.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
     with:
       package-path: .
       runs-on: ubuntu-slim
@@ -46,7 +48,9 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/shell-lint.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+      security-events: write
+      pull-requests: write
+    uses: dceoy/gha-for-devops/.github/workflows/shell-lint.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
     with:
       search-path: .
   python-test:
@@ -56,7 +60,7 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'lint-and-test')
     permissions:
       contents: read
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-test.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
     with:
       package-path: .
       runs-on: ubuntu-slim
@@ -66,7 +70,7 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.workflow == 'docs-deploy')
     permissions:
       contents: write
-    uses: dceoy/gha-for-devops/.github/workflows/python-package-mkdocs-gh-deploy.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+    uses: dceoy/gha-for-devops/.github/workflows/python-package-mkdocs-gh-deploy.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
     with:
       package-path: .
       runs-on: ubuntu-slim
@@ -79,7 +83,7 @@ jobs:
       - python-lint-and-scan
       - shell-lint
       - python-test
-    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@cacff86857024d7895e3bddfa24d4799ffa05039  # v2.3.9
+    uses: dceoy/gha-for-devops/.github/workflows/dependabot-auto-merge.yml@b7aa6e193a9e8f7661ca480b42a72466cebe94c3  # v2.6.0
     permissions:
       contents: write
       pull-requests: write
