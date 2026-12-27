@@ -354,6 +354,9 @@ class GhCredentials:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(_HOSTS_TEMPLATE.format(token=token))
+            # name comes from mkstemp in the private staging dir above; the
+            # target is the fixed _hosts path in the same directory.
+            # bearer:disable python_lang_path_traversal
             Path(name).replace(self._hosts)
         except BaseException:
             Path(name).unlink()

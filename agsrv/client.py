@@ -474,6 +474,8 @@ def _read_prompt(prompt: str | None, prompt_file: str | None) -> str:
         text = sys.stdin.read()
     else:
         try:
+            # --prompt-file is the caller explicitly naming a file to read.
+            # bearer:disable python_lang_path_traversal
             text = Path(cast("str", prompt_file)).read_text(encoding="utf-8")
         except OSError as exc:
             msg = f"cannot read prompt file {prompt_file}: {exc}"

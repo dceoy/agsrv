@@ -215,6 +215,9 @@ def sweep_scratch(root_fd: int) -> None:
     with suppress(OSError):
         parent = os.open(SCRATCH_DIR, _DIR_FLAGS, dir_fd=root_fd)
         try:
+            # Bearer path-traversal sink is descriptor-relative here (fd-held
+            # private scratch dir), not a caller-controlled path.
+            # bearer:disable python_lang_path_traversal
             for name in os.listdir(parent):  # ruff: ignore[os-listdir]
                 with suppress(OSError):
                     os.rmdir(name, dir_fd=parent)
@@ -678,8 +681,9 @@ def _seal_private(child_fd: int, name: str) -> tuple[int, int]:
         TmpdirError: If the mode is not ``0700`` afterwards.
     """
     # Apply the exact mode on the descriptor (the umask may have narrowed it).
-    # 0o700 owner-only by design; semgrep cannot resolve _PRIVATE_MODE.
+    # 0o700 owner-only by design; semgrep and Bearer cannot resolve _PRIVATE_MODE.
     # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long, commented-out-code]
+    # bearer:disable python_lang_file_permissions
     os.fchmod(child_fd, _PRIVATE_MODE)
     info = os.fstat(child_fd)
     if stat.S_IMODE(info.st_mode) != _PRIVATE_MODE:
@@ -753,13 +757,15 @@ def _capture(turn: _Turn) -> str | None:
 
 def _make_removable(child_fd: int) -> None:
     """Let read-only subdirectories be emptied (descriptor-based chmod only)."""
-    # 0o700 owner-only by design; semgrep cannot resolve _PRIVATE_MODE.
+    # 0o700 owner-only by design; semgrep and Bearer cannot resolve _PRIVATE_MODE.
     # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long, commented-out-code]
+    # bearer:disable python_lang_file_permissions
     os.fchmod(child_fd, _PRIVATE_MODE)
     for _top, _dirs, _files, dirfd in os.fwalk(".", dir_fd=child_fd):
         with suppress(OSError):
-            # 0o700 owner-only by design; semgrep cannot resolve _PRIVATE_MODE.
+            # 0o700 owner-only by design; semgrep and Bearer cannot resolve _PRIVATE_MODE.
             # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long, commented-out-code]
+            # bearer:disable python_lang_file_permissions
             os.fchmod(dirfd, _PRIVATE_MODE)
 
 
