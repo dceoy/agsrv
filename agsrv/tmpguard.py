@@ -763,7 +763,7 @@ def _make_removable(child_fd: int) -> None:
     os.fchmod(child_fd, _PRIVATE_MODE)
     for _top, _dirs, _files, dirfd in os.fwalk(".", dir_fd=child_fd):
         with suppress(OSError):
-            # 0o700 owner-only by design; semgrep and Bearer cannot resolve _PRIVATE_MODE.
+            # 0o700 owner-only by design; scanners cannot resolve _PRIVATE_MODE.
             # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long, commented-out-code]
             # bearer:disable python_lang_file_permissions
             os.fchmod(dirfd, _PRIVATE_MODE)
