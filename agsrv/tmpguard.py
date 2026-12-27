@@ -97,10 +97,11 @@ def _forbidden_stage_roots() -> tuple[Path, ...]:
     Returns:
         Directories under which a staging directory is refused.
     """
+    # These paths are refused as staging roots, never written to.
     roots = [
-        Path("/tmp"),  # ruff: ignore[hardcoded-temp-file]
-        Path("/var/tmp"),  # ruff: ignore[hardcoded-temp-file]
-        Path("/dev/shm"),  # ruff: ignore[hardcoded-temp-file]
+        Path("/tmp"),  # ruff: ignore[hardcoded-temp-file]  # NOSONAR(S5443)
+        Path("/var/tmp"),  # ruff: ignore[hardcoded-temp-file]  # NOSONAR(S5443)
+        Path("/dev/shm"),  # ruff: ignore[hardcoded-temp-file]  # NOSONAR(S5443)
         Path(tempfile.gettempdir()),
     ]
     return tuple(dict.fromkeys(r.resolve() for r in roots))
@@ -539,7 +540,8 @@ def check_space(settings: "Settings", anchors: Anchors, cwd: Admitted) -> None:
         HTTPException: If free space cannot be established or is insufficient.
     """
     targets: list[tuple[str, int | None, int]] = [
-        ("/tmp", None, settings.tmp_min_free_bytes),  # ruff: ignore[hardcoded-temp-file]
+        # Only statvfs reads /tmp here.
+        ("/tmp", None, settings.tmp_min_free_bytes),  # ruff: ignore[hardcoded-temp-file]  # NOSONAR(S5443)
         (str(anchors.root_path), anchors.root_fd, settings.workspace_min_free_bytes),
     ]
     if cwd.path != anchors.root_path:
