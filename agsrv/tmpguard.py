@@ -683,7 +683,9 @@ def _seal_private(child_fd: int, name: str) -> tuple[int, int]:
     # Apply the exact mode on the descriptor (the umask may have narrowed it).
     # 0o700 owner-only by design; semgrep and Bearer cannot resolve _PRIVATE_MODE.
     # bearer:disable python_lang_file_permissions
-    os.fchmod(child_fd, _PRIVATE_MODE)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long]
+    os.fchmod(
+        child_fd, _PRIVATE_MODE
+    )  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long]
     info = os.fstat(child_fd)
     if stat.S_IMODE(info.st_mode) != _PRIVATE_MODE:
         msg = f"staged directory {name} has unexpected mode"
@@ -758,12 +760,16 @@ def _make_removable(child_fd: int) -> None:
     """Let read-only subdirectories be emptied (descriptor-based chmod only)."""
     # 0o700 owner-only by design; semgrep and Bearer cannot resolve _PRIVATE_MODE.
     # bearer:disable python_lang_file_permissions
-    os.fchmod(child_fd, _PRIVATE_MODE)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long]
+    os.fchmod(
+        child_fd, _PRIVATE_MODE
+    )  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long]
     for _top, _dirs, _files, dirfd in os.fwalk(".", dir_fd=child_fd):
         with suppress(OSError):
             # 0o700 owner-only by design; scanners cannot resolve _PRIVATE_MODE.
             # bearer:disable python_lang_file_permissions
-            os.fchmod(dirfd, _PRIVATE_MODE)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long]
+            os.fchmod(
+                dirfd, _PRIVATE_MODE
+            )  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions  # ruff: ignore[line-too-long]
 
 
 def _empty_through(child_fd: int) -> None:
