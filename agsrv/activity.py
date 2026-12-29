@@ -12,11 +12,15 @@ if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
 
+# bearer:disable object
 Kind = Literal["sync_query", "job"]
+# bearer:disable object
 Agent = Literal["claude", "codex", "muse", "agy"]
+# bearer:disable object
 State = Literal["running", "waiting"]
 # slot: agent concurrency slot; workspace: exclusive workspace lease;
 # probe: availability handshake that must pass before the turn may start.
+# bearer:disable object
 Waiting = Literal["slot", "workspace", "probe"]
 
 

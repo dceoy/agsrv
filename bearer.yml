@@ -1,13 +1,11 @@
 # Bearer 2.1.3 (bearer-rules v0.48.4) aborts with "python scan failed: query
-# returned more than one result" on the three files below (2026-12-27).
-# The crash happens while scanning, before any finding is produced, so inline
-# bearer:disable suppressions cannot prevent it (verified locally: the same
-# crash occurs with bearer:disable comments present). The files are excluded
-# here instead; Bearer remains enabled for the rest of the repository.
+# returned more than one result" on subscripts with several elements, such as
+# Literal["a", "b"], that are used as values. "bearer:disable object" on the
+# line before such a statement avoids that in the other files. main.py stays
+# excluded, because a scan of it also reports a finding that nobody has
+# triaged yet. Bearer remains enabled for the rest of the repository.
 # The key is nested under `scan` per Bearer's config schema; a top-level
 # `skip-path` is silently ignored.
 scan:
   skip-path:
     - agsrv/main.py
-    - agsrv/jobs.py
-    - agsrv/activity.py
