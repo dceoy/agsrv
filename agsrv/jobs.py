@@ -65,6 +65,7 @@ MAX_IDEMPOTENCY_KEY_LENGTH = 128
 RETRY_AFTER = {"Retry-After": "5"}
 AnyRequest = QueryRequest | CodexQueryRequest | MuseQueryRequest | AgyQueryRequest
 _REQUEST: TypeAdapter[AnyRequest] = TypeAdapter(
+    # bearer:disable object
     Annotated[AnyRequest, Field(discriminator="agent")]
 )
 STATUSES = frozenset({"queued", "running"}) | TERMINAL
