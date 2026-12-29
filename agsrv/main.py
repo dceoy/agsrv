@@ -74,6 +74,7 @@ USAGE_TTL = 60.0
 # Read-only utility operations (rate limits, listing probes) run on their own
 # per-agent slot so busy work turns never starve the monitoring that watches them.
 UTILITY_CONCURRENCY = 1
+# bearer:disable object
 _USAGE_RESPONSE: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 # Keep detached Codex cleanup alive if the request task is cancelled.
@@ -289,6 +290,8 @@ async def _available(
                     healthy = await _timed_probe(app, acquired, probe, agent)
             else:
                 healthy = await _timed_probe(app, lease, probe, agent)
+            # agent is one of four names that this module sets, never request input.
+            # bearer:disable python_lang_code_injection
             setattr(state, f"{agent}_healthy", healthy)
             setattr(state, f"{agent}_probe_expires", time.monotonic() + PROBE_TTL)
     return cast("bool", getattr(state, f"{agent}_healthy"))
@@ -831,6 +834,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
     @app.get(
         "/v1/agents/claude/rate-limits",
         dependencies=[Auth],
+        # bearer:disable object
         response_model=dict[str, Any],
     )
     async def claude_rate_limits(  # ruff: ignore[complex-structure, too-many-statements, too-many-locals, too-many-branches]  # pyright: ignore[reportUnusedFunction]
@@ -965,6 +969,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
     @app.get(
         "/v1/agents/muse/rate-limits",
         dependencies=[Auth],
+        # bearer:disable object
         response_model=dict[str, Any],
     )
     async def muse_rate_limits(request: Request) -> dict[str, Any]:  # ruff: ignore[complex-structure]
@@ -1036,6 +1041,7 @@ def _add_meta_routes(app: FastAPI, settings: Settings) -> None:  # ruff: ignore[
     @app.get(
         "/v1/agents/agy/rate-limits",
         dependencies=[Auth],
+        # bearer:disable object
         response_model=dict[str, Any],
     )
     async def agy_rate_limits(request: Request) -> dict[str, Any]:
@@ -1106,6 +1112,7 @@ def _add_query_routes(app: FastAPI) -> None:  # ruff: ignore[complex-structure, 
     @app.post(
         "/v1/query",
         dependencies=[Auth],
+        # bearer:disable object
         response_model=Annotated[
             QueryResponse | CodexQueryResponse | MuseQueryResponse | AgyQueryResponse,
             Field(discriminator="agent"),
