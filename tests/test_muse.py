@@ -14,8 +14,9 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from muse_code.facade.approval import ApprovalPresentations, ApprovalRouter
+from muse_code.facade.approval import ApprovalRouter
 from muse_code.facade.turn_handle import _Completed, _TerminalUnknown, _Unqueued  # pyright: ignore[reportPrivateUsage]
+from muse_code.fold.approval_presentations import ApprovalPresentations
 
 from agsrv import main, muse
 from agsrv.config import Settings
@@ -536,9 +537,9 @@ async def test_approval_failure_through_sdk(
                 "approvalId": "a",
                 "currentRequirementId": {"approvalId": "a", "sourceIndex": 0},
                 "availableChoices": choices,
-            },
+            },  # pyright: ignore[reportArgumentType]
             "request",
-        )  # pyright: ignore[reportArgumentType]
+        )
         assert round_trip is not None
         await round_trip
         await asyncio.sleep(0)
