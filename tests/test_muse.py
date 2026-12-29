@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from muse_code.facade.approval import ApprovalRouter
+from muse_code.facade.approval import ApprovalPresentations, ApprovalRouter
 from muse_code.facade.turn_handle import _Completed, _TerminalUnknown, _Unqueued  # pyright: ignore[reportPrivateUsage]
 
 from agsrv import main, muse
@@ -524,7 +524,7 @@ async def test_approval_failure_through_sdk(
     """The SDK sends no approval decision and the run reports its own outcome."""
     connection = MagicMock()
     connection.command = AsyncMock()
-    router = ApprovalRouter("s", connection)
+    router = ApprovalRouter("s", connection, ApprovalPresentations())
     session = MagicMock()
     session.on_approval = router.on_approval
     session.on_approval_error = router.on_approval_error
